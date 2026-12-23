@@ -1,0 +1,31 @@
+import time
+
+import pandas as pd
+import yfinance as yf
+
+
+def download_prices(tickers: list[str], start: str, attempts: int = 4) -> dict[str, pd.DataFrame]:
+    """下載還原權值後的每日開盤與收盤價。任何一檔抓不到就視為失敗，不默默略過。"""
+    prices: dict[str, pd.DataFrame] = {}
+    for attempt in range(attempts):
+        for ticker in [t for t in tickers if t not in prices]:
+            try:
+                frame = yf.Ticker(ticker).history(start=start, auto_adjust=True)
+            except Exception as error:  # yfinance 對限流與斷線會丟出多種例外
+                print(f"{ticker} 下載失敗：{type(error).__name__}")
+                continue
+            if not frame.empty:
+                prices[ticker] = clean(frame)
+        if len(prices) == len(tickers):
+            return prices
+        if attempt < attempts - 1:
+            time.sleep(20 * (attempt + 1))
+    missing = [t for t in tickers if t not in prices]
+    raise RuntimeError(f"無法取得行情：{', '.join(missing)}")
+
+
+def clean(frame: pd.DataFrame) -> pd.DataFrame:
+    frame = frame[["Open", "Close"]].dropna()
+    frame = frame[(frame > 0).all(axis=1)]
+    frame.index = pd.DatetimeIndex(frame.index.date)
+    return frame[~frame.index.duplicated(keep="last")].sort_index()

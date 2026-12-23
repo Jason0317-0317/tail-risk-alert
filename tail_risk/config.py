@@ -1,0 +1,35 @@
+from dataclasses import dataclass
+from pathlib import Path
+
+import yaml
+
+
+@dataclass(frozen=True)
+class Config:
+    basket_file: str
+    etfs: list[str]
+    top_n: int
+    rebalance_band: float
+    basket_max_age_days: int
+    index_ticker: str
+    vix_ticker: str
+    history_start: str
+    tail_quantile: float
+    min_history_weeks: int
+    full_hedge_multiple: float
+    contract_multiplier: float
+    hedge_cost_bps: float
+    hedge_carry_annual: float
+    send_when: str
+
+    def __post_init__(self):
+        if not 0 < self.tail_quantile < 0.5:
+            raise ValueError("tail_quantile 必須介於 0 和 0.5 之間")
+        if self.full_hedge_multiple <= 1:
+            raise ValueError("full_hedge_multiple 必須大於 1")
+        if self.send_when not in ("alert", "always"):
+            raise ValueError("send_when 只能是 alert 或 always")
+
+
+def load_config(path: str | Path = "config.yaml") -> Config:
+    return Config(**yaml.safe_load(Path(path).read_text(encoding="utf-8")))
