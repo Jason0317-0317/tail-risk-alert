@@ -137,9 +137,10 @@ def main():
 
     # 三項信箱設定都沒填時改用 GitHub Issue；只填一部分則視為設定錯誤，由 mailer 報錯
     if len(mailer.missing_settings()) == len(mailer.REQUIRED) and github_issue.available():
-        links = github_issue.upload(files, str(signal.week.date()))
-        (_, pdf_download), *pages = links.values()
-        body = report.render_markdown(signal, [image for _, image in pages], pdf_download)
+        folder = str(signal.week.date())
+        download, *pages = github_issue.upload(files, folder).values()
+        online = github_issue.publish_page(f"{folder}/{next(iter(files))}")
+        body = report.render_markdown(signal, pages, online, download)
         url = github_issue.send(title, body)
         print(f"已建立 Issue，由 GitHub 寄出通知：{url}")
         return

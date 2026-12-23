@@ -128,10 +128,11 @@ def _headline(signal: Signal) -> str:
 PAGES = ("摘要", "投資組合", "細節")
 
 
-def render_markdown(signal: Signal, images: list[str], pdf_url: str) -> str:
-    """GitHub Issue 的內文：直接顯示週報每一頁，最後附 PDF 下載。"""
+def render_markdown(signal: Signal, images: list[str], online: str | None, download: str) -> str:
+    """GitHub Issue 的內文：PDF 連結在最上面，接著直接顯示週報每一頁。"""
     pages = "\n\n".join(f"![週報第 {i} 頁：{name}]({url})" for i, (name, url) in enumerate(zip(PAGES, images), 1))
-    return f"**{_headline(signal)}**\n\n{pages}\n\n[下載 PDF 存檔]({pdf_url})\n"
+    link = f"### [開啟 PDF 週報]({online})" if online else f"[下載 PDF 存檔]({download})"
+    return f"**{_headline(signal)}**\n\n{link}\n\n{pages}\n"
 
 
 def render_html(signal: Signal, images: list[str]) -> str:

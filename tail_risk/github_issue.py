@@ -3,6 +3,7 @@
 import base64
 import json
 import os
+import time
 import urllib.error
 import urllib.request
 
@@ -27,8 +28,8 @@ def _call(method: str, path: str, payload: dict | None = None) -> dict:
         return json.load(response)
 
 
-def upload(files: dict[str, bytes], folder: str) -> dict[str, tuple[str, str]]:
-    """把檔案提交到 charts 分支，回傳每個檔案的（瀏覽網址, 下載網址）。
+def upload(files: dict[str, bytes], folder: str) -> dict[str, str]:
+    """把檔案提交到 charts 分支，回傳每個檔案的網址。
 
     網址固定在該次提交，舊信件的內容不會被之後的週報蓋掉。
     """
@@ -39,7 +40,8 @@ def upload(files: dict[str, bytes], folder: str) -> dict[str, tuple[str, str]]:
             raise
         parent = None  # 第一次執行，分支還不存在
 
-    tree = {"tree": []}
+    # .nojekyll 讓 GitHub Pages 直接提供檔案，不經過網站產生器
+    tree = {"tree": [{"path": ".nojekyll", "mode": "100644", "type": "blob", "content": ""}]}
     if parent:
         tree["base_tree"] = _call("GET", f"git/commits/{parent}")["tree"]["sha"]
     for name, content in files.items():
@@ -64,12 +66,36 @@ def upload(files: dict[str, bytes], folder: str) -> dict[str, tuple[str, str]]:
         _call("POST", "git/refs", {"ref": f"refs/heads/{CHART_BRANCH}", "sha": commit})
     repository = os.environ["GITHUB_REPOSITORY"]
     return {
-        name: (
-            f"https://github.com/{repository}/blob/{commit}/{folder}/{name}",
-            f"https://raw.githubusercontent.com/{repository}/{commit}/{folder}/{name}",
-        )
+        name: f"https://raw.githubusercontent.com/{repository}/{commit}/{folder}/{name}"
         for name in files
     }
+
+
+def publish_page(path: str, attempts: int = 24) -> str | None:
+    """發布到 GitHub Pages，回傳可在瀏覽器直接開啟的網址。
+
+    一般的 GitHub 檔案連結會強制下載 PDF，Pages 則會直接顯示。
+    repo 沒有以 charts 分支開啟 Pages，或發布沒有成功時，回傳 None。
+    """
+    try:
+        site = _call("GET", "pages")
+        if (site.get("source") or {}).get("branch") != CHART_BRANCH:
+            return None
+        # Actions 內建權杖的提交不會自動觸發發布，要主動要求
+        _call("POST", "pages/builds")
+        for _ in range(attempts):
+            time.sleep(5)
+            status = _call("GET", "pages/builds/latest")["status"]
+            if status == "built":
+                return f"{site['html_url'].rstrip('/')}/{path}"
+            if status == "errored":
+                break
+    except urllib.error.HTTPError as error:
+        if error.code != 404:
+            print(f"GitHub Pages 發布失敗（HTTP {error.code}），改用下載連結")
+        return None
+    print("GitHub Pages 發布未完成，改用下載連結")
+    return None
 
 
 def send(subject: str, body: str) -> str:

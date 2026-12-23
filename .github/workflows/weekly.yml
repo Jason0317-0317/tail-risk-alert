@@ -12,6 +12,7 @@ on:
 
 permissions:
   contents: write # 週報存到 charts 分支
+  pages: write # 發布可直接開啟的 PDF
   issues: write # 沒有設定信箱時，用 Issue 通知
 
 jobs:

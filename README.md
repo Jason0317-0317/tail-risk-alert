@@ -38,6 +38,8 @@
 
 歷次週報存在 [`charts` 分支](../../tree/charts)，`main` 不受影響。GitHub 的通知信不能夾帶附件，所以 PDF 以連結提供。
 
+**讓 PDF 點開就能看**（只需設定一次）：到 [Settings → Pages](../../settings/pages)，Source 選 **Deploy from a branch**，Branch 選 **charts** 和 **/ (root)**，按 **Save**。沒設定時，連結會變成下載檔案。
+
 ### 選用：改由自己的信箱寄出
 
 PDF 會直接夾帶在信裡，可以附上約當口數，也不會產生公開的 Issue。在 repo 的 **Settings → Secrets and variables → Actions** 新增：

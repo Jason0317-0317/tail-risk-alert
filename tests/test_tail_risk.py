@@ -276,10 +276,7 @@ def test_files_go_to_their_own_branch(github, exists):
     fake = github(exists)
     links = github_issue.upload({"w.pdf": b"%PDF"}, "2026-12-18")
     assert links == {
-        "w.pdf": (
-            "https://github.com/owner/repo/blob/commits/2026-12-18/w.pdf",
-            "https://raw.githubusercontent.com/owner/repo/commits/2026-12-18/w.pdf",
-        )
+        "w.pdf": "https://raw.githubusercontent.com/owner/repo/commits/2026-12-18/w.pdf"
     }
     commit = next(p for _, path, p in fake.calls if path == "git/commits")
     tree = next(p for _, path, p in fake.calls if path == "git/trees")
@@ -288,6 +285,32 @@ def test_files_go_to_their_own_branch(github, exists):
     method, path, _ = fake.calls[-1]
     assert (method, path) == (("PATCH", "git/refs/heads/charts") if exists else ("POST", "git/refs"))
     assert not any("main" in path for _, path, _ in fake.calls)
+
+
+@pytest.mark.parametrize(
+    "branch, statuses, expected",
+    [
+        ("charts", ["building", "built"], "https://owner.github.io/repo/2026-12-18/w.pdf"),
+        ("charts", ["errored"], None),
+        ("main", [], None),  # Pages 用在別的分支，不要動它
+        (None, [], None),  # 沒有開啟 Pages
+    ],
+)
+def test_pdf_opens_online_only_when_pages_is_ready(monkeypatch, branch, statuses, expected):
+    calls, remaining = [], list(statuses)
+
+    def fake_call(method, path, payload=None):
+        calls.append((method, path))
+        if path == "pages":
+            if branch is None:
+                raise urllib.error.HTTPError("", 404, "Not Found", {}, None)
+            return {"html_url": "https://owner.github.io/repo/", "source": {"branch": branch}}
+        return {"status": remaining.pop(0)} if path.endswith("latest") else {}
+
+    monkeypatch.setattr(github_issue, "_call", fake_call)
+    monkeypatch.setattr(github_issue.time, "sleep", lambda seconds: None)
+    assert github_issue.publish_page("2026-12-18/w.pdf") == expected
+    assert (("POST", "pages/builds") in calls) == (branch == "charts")
 
 
 # ---- 圖表 ----
@@ -327,8 +350,10 @@ def test_risk_history_ends_with_this_weeks_signal(result):
 
 def test_mail_shows_every_page_without_opening_links(result):
     pages = [f"https://e.com/{i}.png" for i in (1, 2, 3)]
-    body = report.render_markdown(result.signal, pages, "https://e.com/w.pdf")
-    assert all(f"]({url})" in body for url in pages) and "(https://e.com/w.pdf)" in body
+    body = report.render_markdown(result.signal, pages, None, "https://e.com/d.pdf")
+    assert all(f"]({url})" in body for url in pages) and "[下載 PDF 存檔](https://e.com/d.pdf)" in body
+    body = report.render_markdown(result.signal, pages, "https://e.com/w.pdf", "https://e.com/d.pdf")
+    assert "[開啟 PDF 週報](https://e.com/w.pdf)" in body and "d.pdf" not in body
     assert "| --- |" not in body  # 表格都在頁面圖片裡
     html = report.render_html(result.signal, ["cid:page-1.png"])
     assert 'src="cid:page-1.png"' in html
