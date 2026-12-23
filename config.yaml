@@ -2,6 +2,7 @@
 # 每次執行都自動抓最新持股重算，結果存回 basket.csv
 holdings_url: https://xiaoyu-etf.pages.dev/data.js
 basket_file: basket.csv
+tracking_file: tracking.csv # 每週預測與實際結果，由程式自動記錄
 etfs: [00981A, 00403A, 00991A, 00982A, 00985A, 00407A, 00405A, 00980A, 00415A, 00993A, 00995A, 00404A, 00994A, 00987A]
 top_n: 30
 rebalance_band: 0.01        # 權重變動超過 1 個百分點才列為需要調整
@@ -21,7 +22,7 @@ min_history_weeks: 156      # 至少累積幾週歷史才開始計算
 full_hedge_multiple: 3.0
 contract_multiplier: 10     # 每點新台幣：微型臺指 10、小型臺指 50、臺股期貨 200
 hedge_cost_bps: 5           # 回測用：每次調整部位的成本（萬分之）
-hedge_carry_annual: 0.03    # 回測用：放空期貨的年化成本（主要是除息逆價差）
+hedge_carry_annual: 0.15    # 回測用：放空期貨的年化總成本，讓結果貼近真實台指期（含逆價差與開盤價差）
 
 # always：每週都寄（對沖部位需要每週更新，包含「可以平倉」）；alert：需要對沖或已重挫才寄
 send_when: always

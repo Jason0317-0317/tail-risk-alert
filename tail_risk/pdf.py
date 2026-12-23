@@ -1,6 +1,7 @@
-"""把整份週報排成 A4 PDF：摘要、投資組合、細節各一頁。"""
+"""把整份週報排成 A4 PDF：摘要、投資組合、細節、模型比較各一頁。"""
 
 import io
+import re
 import unicodedata
 
 import matplotlib.pyplot as plt
@@ -17,7 +18,7 @@ def _page(week, number: int):
     figure = plt.figure(figsize=A4)
     figure.text(0.07, 0.965, f"尾部風險週報　{week}", fontsize=10.5, color=charts.MUTED, va="center")
     figure.text(0.07, 0.03, FOOTER, fontsize=9, color=charts.MUTED, va="center")
-    figure.text(0.93, 0.03, f"{number} / 3", fontsize=9, color=charts.MUTED, va="center", ha="right")
+    figure.text(0.93, 0.03, f"{number} / {len(report.PAGES)}", fontsize=9, color=charts.MUTED, va="center", ha="right")
     return figure
 
 
@@ -54,16 +55,27 @@ def _table(figure, top: float, title: str, header, rows, widths) -> float:
 
 
 def _wrap(text: str, limit: int = 96) -> list[str]:
-    """中文沒有空格可以斷行，依寬度切（全形算 2、半形算 1），標點不落在行首。"""
+    """中文沒有空格可以斷行，依寬度切（全形算 2、半形算 1），標點不落在行首，數字與英文不拆開。"""
     lines, line, width = [], "", 0
-    for char in text:
-        size = 2 if unicodedata.east_asian_width(char) in "WFA" else 1
+    for char in re.findall(r"[!-~]+|.", text):
+        size = sum(2 if unicodedata.east_asian_width(c) in "WFA" else 1 for c in char)
         if width + size > limit and char not in "，。、；：）":
             lines.append(line)
             line, width = "", 0
         line += char
         width += size
     return [*lines, line]
+
+
+def _notes(page, y: float, notes: list[str]) -> float:
+    """逐條寫出說明文字，回傳結束位置（英吋）。"""
+    for note in notes:
+        for i, line in enumerate(_wrap(note)):
+            prefix = "•  " if i == 0 else "    "
+            page.text(0.07, 1 - y / A4[1], prefix + line, fontsize=10, color=charts.MUTED, va="center")
+            y += 0.24
+        y += 0.08
+    return y
 
 
 def _save(document, page) -> bytes:
@@ -82,10 +94,15 @@ def build(analysis, full_multiple: float) -> tuple[bytes, list[bytes]]:
     buffer, images = io.BytesIO(), []
     with plt.rc_context(charts.STYLE), PdfPages(buffer) as document:
         page = _page(week, 1)
+        headlines = {
+            name: (label, report.action(signal.forecasts[name]) if name in signal.forecasts else "")
+            for name, label in report.MODELS.items()
+        }
         charts.draw_risk(
-            _block(page, 0.75, 5.5), signal, report.action(signal), analysis.risk_history, full_multiple
+            _block(page, 0.75, 5.5), signal, headlines, report.week_summary(signal),
+            analysis.risk_history, full_multiple,
         )
-        charts.draw_performance(_block(page, 6.4, 4.6), 4.6, analysis.weekly)
+        charts.draw_performance(_block(page, 6.4, 4.6), 4.6, analysis.weekly, report.LABELS)
         images.append(_save(document, page))
 
         page = _page(week, 2)
@@ -95,24 +112,41 @@ def build(analysis, full_multiple: float) -> tuple[bytes, list[bytes]]:
         images.append(_save(document, page))
 
         page = _page(week, 3)
-        bottom = _table(
-            page, 1.1, "對沖細節", ("項目", "數值"), report.summary_rows(signal), (0.22, 0.78)
-        )
+        header = ("項目", *(report.MODELS[name] for name in signal.forecasts))
+        bottom = _table(page, 1.1, "對沖細節", header, report.summary_rows(signal), (0.22, 0.39, 0.39))
         if rows := report.change_rows(signal):
             title = f"持股異動（和 {signal.previous_as_of.date()} 相比）"
             bottom = _table(page, bottom + 0.3, title, report.CHANGE_HEADERS, rows, (0.34, 0.20, 0.23, 0.23))
+        _notes(page, bottom + 0.1, report.notes(signal))
+        images.append(_save(document, page))
+
+        page = _page(week, 4)
+        log = analysis.log
+        bottom = 1.1
+        if rows := report.tracking_rows(log):
+            bottom = _table(
+                page, bottom, "實際追蹤：先記預測，隔週補上真實結果", report.TRACK_HEADERS, rows,
+                (0.17, 0.14, 0.16, 0.20, 0.16, 0.17),
+            )
+        else:
+            page.text(0.07, 1 - bottom / A4[1], "實際追蹤：先記預測，隔週補上真實結果", fontsize=14, fontweight="bold", va="center")
+            bottom += 0.3
+        bottom = _notes(page, bottom + 0.1, [report.tracking_summary(log, analysis.stats)])
         bottom = _table(
-            page, bottom + 0.3, "對沖效果回測", report.HEADERS,
-            report.performance_rows(analysis.performance), (0.34, 0.20, 0.15, 0.15, 0.16),
+            page, bottom + 0.3, "回測比較", report.HEADERS,
+            report.performance_rows(analysis.performance), (0.33, 0.10, 0.18, 0.13, 0.13, 0.13),
         )
-        y = bottom + 0.1
-        notes = [report.quality(analysis.stats, analysis.period), *report.notes(signal)]
-        for note in notes:
-            for i, line in enumerate(_wrap(note)):
-                prefix = "•  " if i == 0 else "    "
-                page.text(0.07, 1 - y / A4[1], prefix + line, fontsize=10, color=charts.MUTED, va="center")
-                y += 0.24
-            y += 0.08
+        header, rows = report.split_rows(analysis.weekly)
+        if rows:
+            bottom = _table(page, bottom + 0.3, "分段比較", header, rows, (0.25, 0.25, 0.25, 0.25))
+        _notes(
+            page, bottom + 0.1,
+            [
+                report.quality(analysis.stats, analysis.period),
+                f"新模型的資料與設定只用 {report.SPLIT} 年以前挑選，但驗證時同時試了四種做法，"
+                "選出的是其中最好的，所以回測會偏樂觀，要以上方的實際追蹤為準。",
+            ],
+        )
         images.append(_save(document, page))
         document.infodict()["Title"] = f"尾部風險週報 {week}"
     return buffer.getvalue(), images

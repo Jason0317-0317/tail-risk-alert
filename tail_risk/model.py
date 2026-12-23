@@ -1,5 +1,9 @@
+from collections.abc import Callable
+from typing import NamedTuple
+
 import numpy as np
 import pandas as pd
+from sklearn.ensemble import HistGradientBoostingClassifier
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import brier_score_loss, roc_auc_score
 from sklearn.pipeline import make_pipeline
@@ -11,31 +15,51 @@ BASKET = "BASKET"
 MIN_EVENTS = 20
 
 
-def make_model():
-    # 組合本身的尾部事件只有數十次，所以把 30 檔個股與大盤的歷史一起拿來訓練，
-    # 並用強正則化的簡單模型避免過度擬合。隨機森林在樣本外沒有比較好。
-    # 不使用 class_weight，讓輸出維持真實機率的尺度。
+class Model(NamedTuple):
+    make: Callable
+    features: list[str]
+
+
+def _logistic():
     return make_pipeline(StandardScaler(), LogisticRegression(alpha=20, max_iter=1000))
 
 
-def fit(rows: pd.DataFrame):
+def _boosting():
+    # 很淺的樹加上大葉節點，避免過度擬合。關掉提早停止，因為它會隨機抽樣，
+    # 換一個亂數種子，回測的夏普值就會差 0.1 以上。
+    return HistGradientBoostingClassifier(
+        max_depth=2, learning_rate=0.05, max_iter=80, min_samples_leaf=400,
+        l2_regularization=50, early_stopping=False,
+    )
+
+
+# 組合本身的尾部事件只有數十次，所以兩個模型都把 30 檔個股與大盤的歷史一起拿來訓練。
+# 都不使用 class_weight，讓輸出維持真實機率的尺度。
+CURRENT = Model(_logistic, FEATURES)
+
+
+def new_model(market_columns) -> Model:
+    return Model(_boosting, [*FEATURES, *market_columns])
+
+
+def fit(rows: pd.DataFrame, model: Model = CURRENT):
     if rows["target"].sum() < MIN_EVENTS:
         raise ValueError(f"訓練資料中的尾部事件不足 {MIN_EVENTS} 次，無法訓練")
-    return make_model().fit(rows[FEATURES], rows["target"])
+    return model.make().fit(rows[model.features], rows["target"])
 
 
-def predict_week(panel: pd.DataFrame, week: pd.Timestamp) -> pd.Series:
+def predict_week(panel: pd.DataFrame, week: pd.Timestamp, model: Model = CURRENT) -> pd.Series:
     """站在 week 週末、只用當時已知結果的資料訓練，預測組合下一週。"""
     train = panel[panel["label_week"] <= week]
     row = panel[(panel["ticker"] == BASKET) & (panel["week"] == week)]
     result = row.iloc[0].copy()
-    result["probability"] = fit(train).predict_proba(row[FEATURES])[0, 1]
+    result["probability"] = fit(train, model).predict_proba(row[model.features])[0, 1]
     result["base_rate"] = train["target"].mean()
     return result
 
 
 def walk_forward(
-    panel: pd.DataFrame, initial_weeks: int = 260, step_weeks: int = 26
+    panel: pd.DataFrame, model: Model = CURRENT, initial_weeks: int = 260, step_weeks: int = 26
 ) -> pd.DataFrame:
     """組合的樣本外預測：逐步往前推，每次只用當時已經知道結果的資料訓練。"""
     labelled = panel.dropna(subset=["target"])
@@ -48,7 +72,7 @@ def walk_forward(
         test = basket[basket["week"].isin(block)].copy()
         if test.empty or train["target"].sum() < MIN_EVENTS:
             continue
-        test["probability"] = fit(train).predict_proba(test[FEATURES])[:, 1]
+        test["probability"] = fit(train, model).predict_proba(test[model.features])[:, 1]
         test["base_rate"] = train["target"].mean()
         results.append(test)
     if not results:

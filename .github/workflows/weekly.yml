@@ -11,7 +11,7 @@ on:
         default: false
 
 permissions:
-  contents: write # 儲存最新持股；週報存到 charts 分支
+  contents: write # 儲存最新持股與追蹤紀錄；週報存到 charts 分支
   pages: write # 發布可直接開啟的 PDF
   issues: write # 沒有設定信箱時，用 Issue 通知
 
@@ -36,11 +36,13 @@ jobs:
           SMTP_HOST: ${{ secrets.SMTP_HOST }}
           SMTP_PORT: ${{ secrets.SMTP_PORT }}
           PORTFOLIO_VALUE: ${{ secrets.PORTFOLIO_VALUE }}
-      - name: 儲存最新持股
+      - name: 儲存最新持股與追蹤紀錄
         run: |
-          git diff --quiet basket.csv && exit 0
+          git add basket.csv
+          if [ -f tracking.csv ]; then git add tracking.csv; fi
+          git diff --cached --quiet && exit 0
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git commit -m "更新持股組合" basket.csv
+          git commit -m "更新持股組合與追蹤紀錄"
           git pull --rebase origin main
           git push origin HEAD:main

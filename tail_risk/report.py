@@ -5,50 +5,63 @@ import pandas as pd
 
 LABELS = {
     "none": "不對沖",
-    "ml": "ML 對沖",
-    "volatility": "只看波動率（同對沖量）",
-    "constant": "固定對沖（同對沖量）",
+    "current": "現行模型對沖",
+    "new": "新模型對沖",
+    "volatility": "只看波動率（同現行對沖量）",
+    "constant": "固定對沖（同現行對沖量）",
 }
+MODELS = {"current": "現行模型", "new": "新模型"}
+OBSERVING = "兩個模型並列觀察中，還沒決定採用哪一個。"
+SPLIT = 2022  # 新模型的資料與設定只用這一年以前挑選，之後才拿來驗證
 
 
+NO_NEW = "本週抓不到完整的國際市場資料，新模型沒有預測。"
 STALE = "持股資料停在 {}，可能是連續假期或自動抓取失敗。"
+
+
+@dataclass(frozen=True)
+class Forecast:
+    probability: float
+    base_rate: float
+    fraction: float
+    previous_fraction: float
+
+    @property
+    def multiple(self) -> float:
+        return self.probability / self.base_rate
 
 
 @dataclass(frozen=True)
 class Signal:
     week: pd.Timestamp
-    probability: float
-    base_rate: float
+    forecasts: dict[str, Forecast]  # current，以及國際市場資料抓得到時的 new
     weekly_return: float
     threshold: float
     event_now: bool
     beta: float
-    fraction: float
-    previous_fraction: float
     basket_as_of: pd.Timestamp
     basket_stale: bool
     weakest: pd.DataFrame  # ticker, name, weekly_return, event_now
     quantile: float
     changes: pd.DataFrame | None = None  # basket.changes 的結果
     previous_as_of: pd.Timestamp | None = None
-    contracts: int | None = None  # 只放進信件，不印到公開的執行紀錄
+    contracts: dict[str, int] | None = None  # 只放進信件，不印到公開的執行紀錄
 
-    @property
-    def ratio(self) -> float:
-        return self.fraction * self.beta
+    def ratio(self, model: str) -> float:
+        return self.forecasts[model].fraction * self.beta
 
 
 def should_send(signal: Signal, send_when: str) -> bool:
     return (
         send_when == "always"
-        or signal.fraction > 0
-        or signal.previous_fraction > 0  # 需要通知平倉
+        # 包含上週有部位、這週需要通知平倉的情況
+        or any(f.fraction > 0 or f.previous_fraction > 0 for f in signal.forecasts.values())
         or signal.event_now
     )
 
 
-def action(signal: Signal) -> str:
-    now, before = signal.fraction, signal.previous_fraction
+def action(forecast: Forecast) -> str:
+    now, before = forecast.fraction, forecast.previous_fraction
     if now == 0:
         return "不需對沖" if before == 0 else "可平掉對沖部位"
     if before == 0:
@@ -59,30 +72,43 @@ def action(signal: Signal) -> str:
 
 
 def subject(signal: Signal) -> str:
-    level = f" {signal.ratio:.0%}" if signal.fraction > 0 else ""
-    return f"[尾部風險] {action(signal)}{level}（{signal.week.date()}）"
+    levels = "・".join(f"{MODELS[name]} {signal.ratio(name):.0%}" for name in signal.forecasts)
+    return f"[尾部風險] 對沖比例 {levels}（{signal.week.date()}）"
 
 
-def summary_rows(signal: Signal) -> list[tuple[str, str]]:
-    multiple = signal.probability / signal.base_rate
+def summary_rows(signal: Signal) -> list[tuple[str, ...]]:
+    """每列是（項目, 現行模型, 新模型）；新模型沒有資料時只有兩欄。"""
+    forecasts = signal.forecasts
     rows = [
-        ("本週建議", action(signal)),
-        ("台指期空單", f"組合市值的 {signal.ratio:.0%}（beta {signal.beta:.2f} × 對沖程度 {signal.fraction:.0%}，上週 {signal.previous_fraction:.0%}）"),
-        ("下週尾部機率", f"{signal.probability:.1%}（平常的 {multiple:.1f} 倍）"),
-        ("組合本週報酬", f"{signal.weekly_return:+.2%}" + (f"，已屬歷史最差 {signal.quantile:.0%}" if signal.event_now else "")),
-        ("尾部門檻", f"{signal.threshold:.2%}"),
+        ("本週建議", *(action(f) for f in forecasts.values())),
+        ("台指期空單", *(f"組合市值的 {signal.ratio(name):.0%}" for name in forecasts)),
+        ("對沖程度", *(f"{f.fraction:.0%}（上週 {f.previous_fraction:.0%}）" for f in forecasts.values())),
+        ("下週尾部機率", *(f"{f.probability:.1%}（平常的 {f.multiple:.1f} 倍）" for f in forecasts.values())),
     ]
     if signal.contracts is not None:
-        rows.insert(2, ("約當口數", f"放空 {signal.contracts} 口（依設定的組合市值與契約乘數四捨五入）"))
+        rows.append(("約當口數", *(f"放空 {signal.contracts[name]} 口" for name in forecasts)))
     return rows
+
+
+def week_summary(signal: Signal) -> str:
+    event = f"，已屬歷史最差 {signal.quantile:.0%}" if signal.event_now else ""
+    return (
+        f"組合本週報酬 {signal.weekly_return:+.2%}{event}"
+        f"（尾部門檻 {signal.threshold:.2%}，對大盤 beta {signal.beta:.2f}）"
+    )
 
 
 def notes(signal: Signal) -> list[str]:
     items = [
-        "訊號在週末產生，模擬假設下週第一個開盤成交。",
+        "台指期空單 ＝ 對大盤 beta × 對沖程度。口數依設定的組合市值與契約乘數四捨五入。"
+        if signal.contracts is not None
+        else "台指期空單 ＝ 對大盤 beta × 對沖程度。",
+        "訊號在週末產生，模擬假設下週第一個開盤成交，放空成本依真實台指期價格校準。",
         "回測用目前的 30 檔往回推，報酬含後見之明偏誤，只適合比較各種對沖方式的差異，不能當作預期報酬。",
         "期貨有保證金與追繳風險，對沖也可能虧損。本報告僅供研究參考，不構成投資建議。",
     ]
+    if "new" not in signal.forecasts:
+        items.insert(0, NO_NEW)
     if signal.basket_stale:
         items.insert(0, STALE.format(signal.basket_as_of.date()))
     items.append(
@@ -120,43 +146,103 @@ def change_rows(signal: Signal, limit: int = 9) -> list[tuple[str, ...]]:
     return rows
 
 
+HEADERS = ("做法", "夏普值", "最差尾部週平均", "最差單週", "最大回檔", "年化報酬")
+
+
 def performance_rows(performance: pd.DataFrame) -> list[tuple[str, ...]]:
     return [
-        (LABELS[name], f"{row.tail_mean:.1%}", f"{row.worst_week:.1%}", f"{row.max_drawdown:.1%}", f"{row.annual_return:.1%}")
+        (LABELS[name], f"{row.sharpe:.2f}", f"{row.tail_mean:.1%}", f"{row.worst_week:.1%}", f"{row.max_drawdown:.1%}", f"{row.annual_return:.1%}")
         for name, row in performance.iterrows()
     ]
 
 
+def split_rows(weekly: pd.DataFrame) -> tuple[tuple[str, ...], list[tuple[str, ...]]]:
+    """分段夏普值。新模型在 SPLIT 以前沒有優勢，只看全期會誤導。"""
+    names = [name for name in ("none", *MODELS) if name in weekly]
+    periods = {f"{SPLIT - 1} 年以前": weekly[: str(SPLIT - 1)], f"{SPLIT} 年以後": weekly[str(SPLIT) :]}
+    rows = [
+        (label, *(f"{part[name].mean() / part[name].std() * 52**0.5:.2f}" for name in names))
+        for label, part in periods.items()
+        if len(part) > 52
+    ]
+    return ("夏普值分段", *(LABELS[name] for name in names)), rows
+
+
 def quality(stats, period) -> str:
+    aucs = "、".join(f"{MODELS[name]} {value['auc']:.2f}" for name, value in stats.items())
+    first = stats["current"]
     return (
-        f"樣本外期間 {period}，尾部事件 {stats['events']} 次。"
-        f"AUC：ML {stats['auc']:.2f}、只看波動率 {stats['auc_vol_only']:.2f}（亂猜為 0.5）。"
+        f"樣本外期間 {period}，尾部事件 {first['events']} 次。"
+        f"AUC：{aucs}、只看波動率 {first['auc_vol_only']:.2f}（亂猜為 0.5）。"
     )
 
 
-HEADERS = ("做法", "最差尾部週平均", "最差單週", "最大回檔", "年化報酬")
+TRACK_HEADERS = ("預測週", "現行空單", "新模型空單", "隔週實際", "現行對沖後", "新模型對沖後")
 
 
-def render_text(signal: Signal, performance, stats, period) -> str:
-    lines = [f"{key}：{value}" for key, value in summary_rows(signal)]
+def tracking_rows(log: pd.DataFrame, limit: int = 8) -> list[tuple[str, ...]]:
+    def percent(value, digits=1):
+        return "—" if pd.isna(value) else f"{value:+.{digits}%}"
+
+    rows = []
+    for _, row in log.iloc[::-1].head(limit).iterrows():
+        waiting = pd.isna(row["none"])
+        fell = not waiting and row["none"] <= row["threshold"]
+        rows.append(
+            (
+                str(row["week"].date()),
+                *("無資料" if pd.isna(row[f"{m}_ratio"]) else f"{row[f'{m}_ratio']:.0%}" for m in MODELS),
+                "等待結果" if waiting else percent(row["none"]) + (" 大跌" if fell else ""),
+                *(percent(row[m]) for m in MODELS),
+            )
+        )
+    return rows
+
+
+def tracking_summary(log: pd.DataFrame, stats) -> str:
+    """只比較兩個模型都有結果的週，才公平。"""
+    done = log.dropna(subset=["none", *MODELS])
+    yearly = stats["current"]["events"] / stats["current"]["observations"] * 52
+    patience = f"歷史上平均每年只有 {yearly:.0f} 次大跌，要累積幾次才看得出高下。"
+    if done.empty:
+        return f"還沒有已結算的週。每週先記下預測，隔週補上真實結果，記下後不再更改。{patience}"
+    total = (1 + done[["none", *MODELS]]).prod() - 1
+    falls = (done["none"] <= done["threshold"]).sum()
+    return (
+        f"已結算 {len(done)} 週，其中大跌 {falls} 次。累計報酬：不對沖 {total['none']:+.1%}、"
+        f"現行模型 {total['current']:+.1%}、新模型 {total['new']:+.1%}。{patience}"
+    )
+
+
+def _lines(header, rows) -> list[str]:
+    return [f"- {label}：" + "｜".join(f"{h} {v}" for h, v in zip(header[1:], values)) for label, *values in rows]
+
+
+def render_text(signal: Signal, performance, stats, period, log) -> str:
+    lines = [OBSERVING, ""] if "new" in signal.forecasts else [NO_NEW, ""]
+    lines += _lines(("項目", *(MODELS[name] for name in signal.forecasts)), summary_rows(signal))
+    lines += ["", week_summary(signal)]
     lines += ["", "本週最弱個股", *[f"- {item}" for item in _weakest(signal)]]
     if rows := change_rows(signal):
         lines += ["", "持股異動", *["- " + " ".join(row) for row in rows]]
-    lines += ["", "對沖效果回測", quality(stats, period)]
-    for label, *values in performance_rows(performance):
-        lines.append(f"- {label}：" + "｜".join(f"{h} {v}" for h, v in zip(HEADERS[1:], values)))
+    lines += ["", "實際追蹤", tracking_summary(log, stats), *_lines(TRACK_HEADERS, tracking_rows(log))]
+    lines += ["", "回測比較", quality(stats, period), *_lines(HEADERS, performance_rows(performance))]
     lines += ["", *[f"* {note}" for note in notes(signal)]]
     return "\n".join(lines) + "\n"
 
 
 def _headline(signal: Signal) -> str:
-    text = f"下週尾部機率 {signal.probability:.1%}，是平常的 {signal.probability / signal.base_rate:.1f} 倍。"
+    text = "；".join(
+        f"{MODELS[name]}：{action(f)}，空單 {signal.ratio(name):.0%}（尾部機率 {f.probability:.1%}，平常的 {f.multiple:.1f} 倍）"
+        for name, f in signal.forecasts.items()
+    )
+    text += "。" + (OBSERVING if "new" in signal.forecasts else NO_NEW)
     if signal.basket_stale:
         text += STALE.format(signal.basket_as_of.date())
     return text
 
 
-PAGES = ("摘要", "投資組合", "細節")
+PAGES = ("摘要", "投資組合", "細節", "模型比較")
 
 
 def render_markdown(signal: Signal, images: list[str], online: str | None, download: str) -> str:
@@ -169,7 +255,9 @@ def render_markdown(signal: Signal, images: list[str], online: str | None, downl
 def render_html(signal: Signal, images: list[str]) -> str:
     """自有信箱寄出的內文，PDF 另外以附件夾帶。"""
     contracts = (
-        "" if signal.contracts is None else f"<p>約當放空 {signal.contracts} 口。</p>"
+        ""
+        if signal.contracts is None
+        else "<p>約當放空：" + "、".join(f"{MODELS[m]} {n} 口" for m, n in signal.contracts.items()) + "。</p>"
     )
     pages = "".join(
         f'<p><img src="{escape(url)}" alt="週報：{name}" width="720" style="max-width:100%;height:auto"></p>'

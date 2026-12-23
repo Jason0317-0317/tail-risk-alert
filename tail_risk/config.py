@@ -8,6 +8,7 @@ import yaml
 class Config:
     holdings_url: str
     basket_file: str
+    tracking_file: str
     etfs: list[str]
     top_n: int
     rebalance_band: float

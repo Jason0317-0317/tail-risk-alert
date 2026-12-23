@@ -7,13 +7,14 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from tail_risk import github_issue, mailer, model, report
+from tail_risk import github_issue, mailer, model, report, tracking
+from tail_risk import __main__ as program
 from tail_risk.__main__ import analyse, build_files
 from tail_risk import basket as basket_module
 from tail_risk import holdings, pdf
 from tail_risk.basket import basket_close, changes, latest_basket, load_basket, select
 from tail_risk.config import load_config
-from tail_risk.features import FEATURES, weekly_frame
+from tail_risk.features import FEATURES, MARKET_TICKERS, market_features, weekly_frame
 from tail_risk.hedge import contracts, hedge_fraction, performance, simulate, weekly_beta
 
 NOW = pd.Timestamp("2024-06-01 00:17")  # 週六
@@ -46,7 +47,24 @@ def market():
 
 
 @pytest.fixture(scope="module")
-def result(market):
+def world():
+    """國際市場的假行情，只用來確認流程。"""
+    rng = np.random.default_rng(3)
+    days = pd.bdate_range(end="2024-05-31", periods=252 * 16)
+    return {
+        ticker: pd.Series(50 * np.exp(np.cumsum(rng.normal(0, 0.01, len(days)))), index=days)
+        for ticker in MARKET_TICKERS
+    }
+
+
+@pytest.fixture(scope="module")
+def result(market, world):
+    prices, basket = market
+    return analyse(CONFIG, basket, prices, NOW, market_features(world, NOW))
+
+
+@pytest.fixture(scope="module")
+def without_new(market):
     prices, basket = market
     return analyse(CONFIG, basket, prices, NOW)
 
@@ -160,12 +178,45 @@ def test_training_only_uses_known_labels(market, monkeypatch):
     prices, basket = market
     trained, original = [], model.fit
     monkeypatch.setattr(
-        model, "fit", lambda rows: trained.append(rows["label_week"].max()) or original(rows)
+        model, "fit",
+        lambda rows, *spec: trained.append(rows["label_week"].max()) or original(rows, *spec),
     )
     signal, *_ = analyse(CONFIG, basket, prices, NOW)
-    assert trained[0] == signal.week  # 最新一週
-    assert trained[1] < signal.week  # 重現上週的建議時，看不到本週
-    assert trained[2:] == sorted(trained[2:])
+    *history, latest, before = trained
+    assert latest == signal.week  # 最新一週
+    assert before < signal.week  # 重現上週的建議時，看不到本週
+    assert history == sorted(history)
+
+
+def test_market_features_do_not_change_when_future_arrives(world):
+    cut = pd.Timestamp("2020-01-04")
+    full = market_features(world, NOW)
+    early = market_features({t: close[:cut] for t, close in world.items()}, cut)
+    assert not early.iloc[-1].isna().any()
+    pd.testing.assert_frame_equal(full.loc[early.index], early, check_freq=False)
+
+
+def test_current_model_still_runs_without_market_data(world, without_new, monkeypatch, capsys):
+    stale = world | {"^SOX": world["^SOX"][:"2024-05-01"]}
+    with pytest.raises(ValueError, match="SOX"):
+        market_features(stale, NOW)
+
+    def broken(*args, **kwargs):
+        raise RuntimeError("無法取得行情：^SOX")
+
+    monkeypatch.setattr(program, "download_prices", broken)
+    assert program.load_market(CONFIG, {}, NOW) is None
+    assert "新模型本週沒有預測" in capsys.readouterr().out
+    signal = without_new.signal
+    assert list(signal.forecasts) == ["current"] and "新模型" not in report.subject(signal)
+    assert report.NO_NEW in report.render_text(signal, *without_new[1:4], without_new.log)
+    assert len(build_files(CONFIG, without_new)) == 5
+
+
+def test_new_data_does_not_change_the_current_model(result, without_new):
+    assert result.signal.forecasts["current"] == without_new.signal.forecasts["current"]
+    columns = ["none", "current", "volatility", "constant"]
+    pd.testing.assert_frame_equal(result.weekly[columns], without_new.weekly[columns])
 
 
 # ---- 對沖 ----
@@ -191,21 +242,23 @@ def test_simulation_trades_at_next_open():
         {"week": weeks, "label_week": weeks + pd.Timedelta(days=7), "base_rate": 0.05,
          "probability": [0.05] * 9 + [0.5], "vol_vs_normal": 0.0}
     )
-    returns = simulate(oos, close, index, 3, cost_bps=0, carry=0)
+    returns = simulate({"current": oos}, close, index, 3, cost_bps=0, carry=0)
     last = returns.iloc[-1]
     assert returns.index[-1] == signal_week + pd.Timedelta(days=7)
     assert last["none"] == pytest.approx(-0.19, abs=2e-3)
-    assert last["ml"] - last["none"] == pytest.approx(0.09, abs=2e-3)
+    assert last["current"] - last["none"] == pytest.approx(0.09, abs=2e-3)
 
 
 def test_full_analysis(result):
     signal, table, stats = result[:3]
     assert signal.week == pd.Timestamp("2024-05-31")
-    assert 0 < signal.probability < 1 and 0 <= signal.fraction <= 1
+    assert list(signal.forecasts) == ["current", "new"]
+    for forecast in signal.forecasts.values():
+        assert 0 < forecast.probability < 1 and 0 <= forecast.fraction <= 1
     assert signal.beta == pytest.approx(1.2, abs=0.25)
     assert not signal.basket_stale
-    assert stats["events"] > 10 and stats["auc"] > 0.55
-    assert table.loc["ml", "tail_mean"] > table.loc["none", "tail_mean"]
+    assert stats["current"]["events"] > 10 and stats["current"]["auc"] > 0.55
+    assert table.loc["current", "tail_mean"] > table.loc["none", "tail_mean"]
 
 
 def test_drawdown_counts_loss_from_the_first_week():
@@ -219,14 +272,17 @@ def test_report_covers_opening_and_closing_a_hedge(result):
     from dataclasses import replace
 
     signal, *rest = result
-    quiet = replace(signal, fraction=0.0, previous_fraction=0.0, event_now=False)
-    close_out = replace(quiet, previous_fraction=0.5)
-    opened = replace(quiet, fraction=0.5)
+    flat = report.Forecast(0.05, 0.05, 0.0, 0.0)
+    quiet = replace(signal, forecasts={"current": flat, "new": flat}, event_now=False)
+    close_out = replace(quiet, forecasts={"current": flat, "new": replace(flat, previous_fraction=0.5)})
+    opened = replace(quiet, forecasts={"current": replace(flat, fraction=0.5), "new": flat}, beta=1.2)
     assert not report.should_send(quiet, "alert") and report.should_send(quiet, "always")
-    assert report.should_send(close_out, "alert") and "可平掉" in report.subject(close_out)
-    assert report.should_send(opened, "alert") and "建立對沖" in report.subject(opened)
-    assert "口" not in report.render_text(opened, *rest[:3])
-    assert "放空 3 口" in report.render_text(replace(opened, contracts=3), *rest[:3])
+    assert report.should_send(close_out, "alert") and report.action(close_out.forecasts["new"]) == "可平掉對沖部位"
+    assert report.should_send(opened, "alert") and "現行模型 60%・新模型 0%" in report.subject(opened)
+    text = report.render_text(replace(opened, contracts={"current": 3, "new": 0}), *rest[:3], result.log)
+    assert "放空 3 口" in text
+    # 口數會透露組合規模，沒有設定時不能出現
+    assert "口" not in report.render_text(opened, *rest[:3], result.log)
     assert any("持股資料停在" in note for note in report.notes(replace(opened, basket_stale=True)))
 
 
@@ -369,12 +425,13 @@ def test_report_files_render_in_every_state(result):
     from dataclasses import replace
 
     halted = result.holdings.assign(weekly_return=np.nan, event_now=False)
-    quiet = replace(result.signal, fraction=0.0, previous_fraction=0.0)
+    flat = report.Forecast(0.05, 0.05, 0.0, 0.0)
+    quiet = replace(result.signal, forecasts={"current": flat, "new": flat})
     calm = result.risk_history * 0.1
     for case in (result, result._replace(signal=quiet, holdings=halted, risk_history=calm)):
         files = build_files(CONFIG, case)
         document, *pages = files.values()
-        assert list(files) == ["tail-risk-2024-05-31.pdf", "page-1.png", "page-2.png", "page-3.png"]
+        assert list(files) == ["tail-risk-2024-05-31.pdf", *(f"page-{i}.png" for i in (1, 2, 3, 4))]
         assert document.startswith(b"%PDF")
         assert all(page.startswith(b"\x89PNG") for page in pages)
 
@@ -382,7 +439,8 @@ def test_report_files_render_in_every_state(result):
 def test_risk_history_ends_with_this_weeks_signal(result):
     signal = result.signal
     assert result.risk_history.index[-1] == signal.week
-    assert result.risk_history.iloc[-1] == pytest.approx(signal.probability / signal.base_rate)
+    for name, forecast in signal.forecasts.items():
+        assert result.risk_history[name].iloc[-1] == pytest.approx(forecast.multiple)
     assert result.risk_history.index.is_monotonic_increasing
 
 
@@ -402,6 +460,7 @@ def test_wrap_keeps_text_and_never_starts_with_punctuation():
     lines = pdf._wrap(text, 24)
     assert "".join(lines) == text and len(lines) > 5
     assert not any(line.startswith("，") for line in lines)
+    assert all("0.73" in line or "0" not in line for line in pdf._wrap("只看波動率 0.73，" * 9, 25))
 
 
 def test_changes_appear_in_the_report(result):
@@ -413,5 +472,58 @@ def test_changes_appear_in_the_report(result):
     rows = report.change_rows(moved)
     assert rows[0][:3] == ("股0 S0", "新進", "—")
     assert len(rows) == 9 and rows[-1][0] == "另有 4 檔"
-    assert "持股異動" in report.render_text(moved, *result[1:4])
+    assert "持股異動" in report.render_text(moved, *result[1:4], result.log)
     assert build_files(CONFIG, result._replace(signal=moved))
+
+
+# ---- 實際追蹤 ----
+
+def tracked(week, current, new, none=np.nan):
+    return {"week": pd.Timestamp(week), "current_ratio": current, "new_ratio": new, "threshold": -0.05,
+            "none": none, "weights": "A:0.6 B:0.4"}
+
+
+def test_prediction_is_recorded_once_and_only_before_the_next_open(result, market):
+    _, basket = market
+    signal = result.signal
+    log = result.log
+    assert log["week"].tolist() == [signal.week] and np.isnan(log["none"].iloc[0])
+    assert log["new_ratio"].iloc[0] == pytest.approx(signal.ratio("new"))
+    assert tracking.record(log, signal, basket, NOW) is log
+    late = pd.Timestamp("2024-06-03 01:00")  # 週一台股開盤後才執行，不算事先預測
+    assert tracking.record(tracking.empty(), signal, basket, late).empty
+
+
+def test_settlement_uses_the_recorded_basket_and_real_prices(tmp_path):
+    days = pd.bdate_range("2024-05-20", "2024-06-14")
+    flat = pd.Series(100.0, index=days)
+    fell = flat.where(days < "2024-06-03", 90.0)
+    index = pd.DataFrame({"Open": fell, "Close": fell})  # 週一跳空下跌 10%
+    prices = {"I": index, "A": pd.DataFrame({"Close": fell}), "B": pd.DataFrame({"Close": flat})}
+    log = pd.DataFrame([tracked("2024-05-24", 1.0, 0.0, 0.01), tracked("2024-05-31", 0.5, 1.0)])
+    log = log.reindex(columns=tracking.COLUMNS)
+
+    waiting = tracking.settle(log, prices, "I", pd.Timestamp("2024-05-31"), 0, 0)
+    assert np.isnan(waiting["none"].iloc[1])  # 隔週還沒結束
+    done = tracking.settle(log, prices, "I", pd.Timestamp("2024-06-07"), 0, 0).iloc[1]
+    assert done["none"] == pytest.approx(-0.06)
+    assert done["current"] == pytest.approx(0.04)  # 跳空由上週的 100% 部位承擔
+    assert done["new"] == pytest.approx(-0.06)  # 開盤才建立部位，賺不到跳空
+
+    partial = tracking.settle(log, {k: v for k, v in prices.items() if k != "B"}, "I", days[-1], 0, 0)
+    assert np.isnan(partial["none"].iloc[1]) and partial["none"].iloc[0] == 0.01
+    assert tracking.pending_tickers(log) == {"A", "B"}
+
+    tracking.save(log, tmp_path / "t.csv")
+    pd.testing.assert_frame_equal(tracking.load(tmp_path / "t.csv"), log, check_dtype=False)
+    assert tracking.load(tmp_path / "none.csv").empty
+
+
+def test_tracking_table_fits_and_reports_totals(result):
+    rows = [tracked(week, 1.0, 0.5, -0.06) | {"current": 0.01, "new": -0.02}
+            for week in pd.date_range("2023-01-06", periods=30, freq="W-FRI")]
+    log = pd.DataFrame([*rows, tracked("2023-08-04", 1.0, np.nan)]).reindex(columns=tracking.COLUMNS)
+    shown = report.tracking_rows(log)
+    assert len(shown) == 8 and shown[0][2:4] == ("無資料", "等待結果") and shown[1][3] == "-6.0% 大跌"
+    assert "已結算 30 週，其中大跌 30 次" in report.tracking_summary(log, result.stats)
+    assert len(build_files(CONFIG, result._replace(log=log))) == 5

@@ -4,6 +4,7 @@ import matplotlib
 
 matplotlib.use("Agg")
 import matplotlib.dates as mdates
+import matplotlib.lines
 import matplotlib.ticker
 import numpy as np
 import pandas as pd
@@ -11,6 +12,7 @@ import pandas as pd
 FONT = "Noto Sans CJK TC"
 INK, MUTED, GRID, AXIS = "#191919", "#666666", "#e7e7e7", "#c2c2c2"
 BLUE, ORANGE, GRAY = "#257de0", "#f47230", "#9c9c9c"
+COLORS = {"none": GRAY, "current": BLUE, "new": ORANGE}
 UP, DOWN = "#dc3c3d", "#00a888"  # 台股慣例：紅漲綠跌（已通過色盲辨識檢查）
 
 STYLE = {
@@ -51,42 +53,74 @@ def _end_dot(ax, x, y, color) -> None:
     ax.plot([x], [y], "o", ms=9, mfc=color, mec="white", mew=2, zorder=5, clip_on=False)
 
 
-def draw_risk(figure, signal, action: str, history: pd.Series, full_multiple: float) -> None:
-    """本週建議與關鍵數字，加上近一年的風險走勢。history 是機率相對平常的倍數。"""
-    history = history.tail(52)
-    figure.text(0.04, 0.955, "本週建議（台指期空單占組合市值的比例）", fontsize=11, color=MUTED, va="top")
-    hero = f"{action} {signal.ratio:.0%}" if signal.fraction > 0 else action
-    figure.text(0.04, 0.905, hero, fontsize=32, fontweight="bold", va="top")
-    tiles = [
-        ("下週尾部機率", f"{signal.probability:.1%}", f"平常 {signal.base_rate:.1%}"),
-        ("對沖程度", f"{signal.fraction:.0%}", f"上週 {signal.previous_fraction:.0%}"),
-        ("組合本週報酬", f"{signal.weekly_return:+.2%}", f"尾部門檻 {signal.threshold:.2%}"),
-    ]
-    for x, (label, value, note) in zip((0.04, 0.36, 0.68), tiles):
-        figure.text(x, 0.735, label, fontsize=10.5, color=MUTED, va="top")
-        figure.text(x, 0.690, value, fontsize=20, fontweight="bold", va="top")
-        figure.text(x, 0.605, note, fontsize=10, color=MUTED, va="top")
+def _spread(values: list[float], gap: float, low: float, high: float) -> list[float]:
+    """把標籤的位置錯開到至少相隔 gap，並留在 low 與 high 之間。"""
+    order = np.argsort(values)
+    placed = np.sort(np.asarray(values, dtype=float))
+    for _ in range(200):
+        for i in range(len(placed) - 1):
+            overlap = gap - (placed[i + 1] - placed[i])
+            if overlap > 1e-9:
+                placed[i] -= overlap / 2
+                placed[i + 1] += overlap / 2
+        placed += max(low - placed[0], 0) - max(placed[-1] - high, 0)
+    result = np.empty(len(placed))
+    result[order] = placed
+    return result.tolist()
 
-    figure.text(0.04, 0.515, "近一年風險：尾部機率是平常的幾倍", fontsize=12, fontweight="bold", va="top")
-    ax = figure.add_axes((0.08, 0.075, 0.70, 0.385))
+
+def _end_labels(ax, labels, gap: float) -> None:
+    """在圖右側標示每條線的終點。labels 是 (數值, 文字, 顏色, 是否粗體)。"""
+    low, high = ax.get_ylim()
+    right = ax.get_yaxis_transform()
+    positions = _spread([value for value, *_ in labels], (high - low) * gap, low, high)
+    for (value, text, color, bold), position in zip(labels, positions):
+        ax.plot([1.015, 1.05], [value, position], transform=right, color=color, lw=1, clip_on=False)
+        ax.text(
+            1.06, position, text, transform=right, va="center", fontsize=10.5, linespacing=1.35,
+            color=INK if bold else MUTED, fontweight="bold" if bold else "normal",
+        )
+
+
+def draw_risk(figure, signal, headlines, summary: str, history: pd.DataFrame, full_multiple: float) -> None:
+    """兩個模型的本週建議並列，加上近一年的風險走勢。
+
+    headlines 是每個模型的（名稱, 建議）；history 每欄是一個模型的機率相對平常的倍數。
+    """
+    history = history.tail(52)
+    figure.text(0.04, 0.965, "本週建議（台指期空單占組合市值的比例）", fontsize=11, color=MUTED, va="top")
+    for x, name in zip((0.04, 0.53), headlines):
+        label, advice = headlines[name]
+        figure.add_artist(matplotlib.lines.Line2D([x, x], [0.665, 0.90], color=COLORS[name], lw=4))
+        figure.text(x + 0.025, 0.905, label, fontsize=11.5, fontweight="bold", va="top")
+        if name not in signal.forecasts:
+            figure.text(x + 0.025, 0.850, "本週無資料", fontsize=24, fontweight="bold", va="top", color=MUTED)
+            continue
+        forecast = signal.forecasts[name]
+        figure.text(x + 0.025, 0.850, f"{advice} {signal.ratio(name):.0%}", fontsize=24, fontweight="bold", va="top")
+        figure.text(
+            x + 0.025, 0.755,
+            f"下週尾部機率 {forecast.probability:.1%}，平常的 {forecast.multiple:.1f} 倍\n"
+            f"對沖程度 {forecast.fraction:.0%}，上週 {forecast.previous_fraction:.0%}",
+            fontsize=10.5, color=MUTED, va="top", linespacing=1.5,
+        )
+    figure.text(0.04, 0.610, summary, fontsize=10.5, color=INK, va="top")
+
+    figure.text(0.04, 0.525, "近一年風險：尾部機率是平常的幾倍", fontsize=12, fontweight="bold", va="top")
+    ax = figure.add_axes((0.08, 0.075, 0.68, 0.385))
     ax.grid(axis="y")
-    ax.fill_between(history.index, 0, history, color=BLUE, alpha=0.10, linewidth=0)
-    ax.plot(history.index, history, color=BLUE)
-    _end_dot(ax, history.index[-1], history.iloc[-1], BLUE)
-    top = max(history.max() * 1.1, full_multiple * 1.35)
+    top = max(history.max().max() * 1.1, full_multiple * 1.35)
     ax.set_ylim(0, top)
     ax.set_xlim(history.index[0], history.index[-1])
-    right = ax.get_yaxis_transform()
+    labels = []
     for level, text in ((1, "開始對沖"), (full_multiple, "完全對沖")):
         ax.axhline(level, color=MUTED, lw=1.5, ls=(0, (6, 4)), zorder=1)
-        ax.text(1.04, level, f"{text} {level:g} 倍", transform=right, va="center", fontsize=10, color=MUTED)
-    # 目前數值的標籤避開兩條參考線的標籤
-    last, gap = history.iloc[-1], top * 0.11
-    position = last
-    for level in (1, full_multiple):
-        if abs(position - level) < gap:
-            position = level + (gap if last >= level else -gap)
-    ax.text(1.04, max(position, 0), f"本週 {last:.1f} 倍", transform=right, va="center", fontsize=11, fontweight="bold")
+        labels.append((level, f"{text} {level:g} 倍", MUTED, False))
+    for name, line in history.items():
+        ax.plot(line.index, line, color=COLORS[name])
+        _end_dot(ax, line.index[-1], line.iloc[-1], COLORS[name])
+        labels.append((line.iloc[-1], f"{headlines[name][0]} {line.iloc[-1]:.1f} 倍", COLORS[name], True))
+    _end_labels(ax, labels, 0.11)
     ax.yaxis.set_major_locator(matplotlib.ticker.MaxNLocator(5, integer=True))
     _month_axis(ax)
 
@@ -137,39 +171,29 @@ def draw_portfolio(figure, height: float, holdings: pd.DataFrame, as_of, quantil
         )
 
 
-def draw_performance(figure, height: float, weekly: pd.DataFrame) -> None:
-    """weekly 是每週報酬，欄位 none、ml、index。畫近一年、起點為 100 的走勢。"""
-    recent = weekly[["none", "ml", "index"]].tail(52)
+def draw_performance(figure, height: float, weekly: pd.DataFrame, labels: dict[str, str]) -> None:
+    """weekly 是每週報酬。畫近一年、起點為 100 的走勢。"""
+    names = [name for name in COLORS if name in weekly]
+    recent = weekly[names].tail(52)
     start = recent.index[0] - pd.Timedelta(days=7)
-    base = pd.DataFrame(100.0, index=[start], columns=recent.columns)
+    base = pd.DataFrame(100.0, index=[start], columns=names)
     value = pd.concat([base, 100 * (1 + recent).cumprod()])
     drawdown = (value / value.cummax() - 1).min()
-    names = {"none": "組合不對沖", "ml": "組合＋ML 對沖", "index": "加權指數"}
-    colors = {"none": BLUE, "ml": ORANGE, "index": GRAY}
     _title(
         figure, height,
-        f"對沖後最大回檔 {drawdown['none']:.0%} → {drawdown['ml']:.0%}，"
-        f"終值 {value['none'].iloc[-1]:.0f} → {value['ml'].iloc[-1]:.0f} 元",
-        "近一年模擬，起點 100 元。用目前的 30 檔往回推，報酬偏高，只適合比較差異",
+        "近一年最大回檔：" + "、".join(f"{labels[name].removesuffix('對沖') if name != 'none' else labels[name]} {drawdown[name]:.0%}" for name in names),
+        "回測模擬，起點 100 元。用目前的 30 檔往回推，報酬偏高，只適合比較差異",
         0.2,
     )
     ax = figure.add_axes((0.08, 0.09, 0.67, 0.68))
     ax.grid(axis="y")
     ax.set_xlim(value.index[0], value.index[-1])
-    for name in ("index", "ml", "none"):
-        ax.plot(value.index, value[name], color=colors[name])
-        _end_dot(ax, value.index[-1], value[name].iloc[-1], colors[name])
-    low, high = ax.get_ylim()
-    # 終點太近時把標籤上下錯開，並用細線連回終點
-    ends = value.iloc[-1].sort_values()
-    positions, gap = [], (high - low) * 0.17
-    for end in ends:
-        positions.append(max(end, positions[-1] + gap) if positions else end)
-    shift = (sum(positions) - ends.sum()) / len(ends)
-    right = ax.get_yaxis_transform()
-    for (name, end), position in zip(ends.items(), positions):
-        position -= shift
-        ax.plot([1.015, 1.05], [end, position], transform=right, color=colors[name], lw=1, clip_on=False)
-        ax.text(1.06, position, f"{names[name]}\n{end:.0f} 元", transform=right, va="center", fontsize=10.5, linespacing=1.35)
-    ax.set_ylim(low, high)
+    for name in names:
+        ax.plot(value.index, value[name], color=COLORS[name])
+        _end_dot(ax, value.index[-1], value[name].iloc[-1], COLORS[name])
+    _end_labels(
+        ax,
+        [(value[n].iloc[-1], f"{labels[n]}\n{value[n].iloc[-1]:.0f} 元", COLORS[n], True) for n in names],
+        0.17,
+    )
     _month_axis(ax)

@@ -6,25 +6,25 @@ from typing import NamedTuple
 
 import pandas as pd
 
-from . import github_issue, mailer, pdf, report
+from . import github_issue, mailer, pdf, report, tracking
 from .basket import basket_close, changes, latest_basket, load_basket
 from .config import Config, load_config
 from .data import download_prices
-from .features import build_panel
+from .features import MARKET_TICKERS, build_panel, market_features
 from .hedge import contracts, hedge_fraction, performance, simulate, weekly_beta
-from .model import BASKET, evaluate, predict_week, walk_forward
-
+from .model import BASKET, CURRENT, evaluate, new_model, predict_week, walk_forward
 
 
 class Analysis(NamedTuple):
     signal: report.Signal
     performance: pd.DataFrame
-    stats: dict
+    stats: dict[str, dict]  # 每個模型的樣本外表現
     period: str
     index_level: float
     holdings: pd.DataFrame  # ticker, name, weight, weekly_return, event_now
-    risk_history: pd.Series  # 每週機率是平常的幾倍
-    weekly: pd.DataFrame  # 每週報酬：none、ml、index 等
+    risk_history: pd.DataFrame  # 每個模型一欄，機率是平常的幾倍
+    weekly: pd.DataFrame  # 每週報酬：none、current、new 等
+    log: pd.DataFrame  # tracking.py 的實際追蹤紀錄
 
 
 def weekly_holdings(basket, closes, panel, week) -> pd.DataFrame:
@@ -40,6 +40,17 @@ def weekly_holdings(basket, closes, panel, week) -> pd.DataFrame:
     )
 
 
+def load_market(config: Config, prices, now: pd.Timestamp) -> pd.DataFrame | None:
+    """新模型用的國際市場資料。抓不到時只少了新模型，現行模型照常執行。"""
+    try:
+        missing = [ticker for ticker in MARKET_TICKERS if ticker not in prices]
+        market = prices | download_prices(missing, config.history_start)
+        return market_features({t: market[t]["Close"] for t in MARKET_TICKERS}, now)
+    except (RuntimeError, ValueError) as error:
+        print(f"新模型本週沒有預測：{error}")
+        return None
+
+
 def build_files(config: Config, analysis: Analysis) -> dict[str, bytes]:
     """PDF 週報，以及每一頁的圖片。"""
     document, pages = pdf.build(analysis, config.full_hedge_multiple)
@@ -47,7 +58,10 @@ def build_files(config: Config, analysis: Analysis) -> dict[str, bytes]:
     return files | {f"page-{i}.png": page for i, page in enumerate(pages, 1)}
 
 
-def analyse(config: Config, basket: pd.DataFrame, prices, now: pd.Timestamp) -> Analysis:
+def analyse(
+    config: Config, basket: pd.DataFrame, prices, now: pd.Timestamp,
+    market: pd.DataFrame | None = None, log: pd.DataFrame | None = None,
+) -> Analysis:
     closes = {ticker: frame["Close"] for ticker, frame in prices.items()}
     index = prices[config.index_ticker]
     value = basket_close(closes, basket, index.index)
@@ -56,49 +70,57 @@ def analyse(config: Config, basket: pd.DataFrame, prices, now: pd.Timestamp) -> 
     panel = build_panel(
         universe, closes[config.vix_ticker], config.tail_quantile, config.min_history_weeks, now
     )
+    models = {"current": CURRENT}
+    if market is not None:
+        panel = panel.join(market, on="week")
+        models["new"] = new_model(market.columns)
 
     weeks = panel.loc[panel["ticker"] == BASKET, "week"].to_list()
-    current, previous = predict_week(panel, weeks[-1]), predict_week(panel, weeks[-2])
-
-    def fraction(row):
-        return float(
-            hedge_fraction(row["probability"] / row["base_rate"], config.full_hedge_multiple)
+    forecasts, risk = {}, {}
+    oos = {name: walk_forward(panel, model) for name, model in models.items()}
+    for name, model in models.items():
+        current, previous = (predict_week(panel, week, model) for week in (weeks[-1], weeks[-2]))
+        fraction, previous_fraction = (
+            float(hedge_fraction(row["probability"] / row["base_rate"], config.full_hedge_multiple))
+            for row in (current, previous)
         )
+        forecasts[name] = report.Forecast(
+            current["probability"], current["base_rate"], fraction, previous_fraction
+        )
+        risk[name] = oos[name].set_index("week").eval("probability / base_rate")
+        risk[name][weeks[-1]] = forecasts[name].multiple
 
     holdings = weekly_holdings(basket, closes, panel, weeks[-1])
     signal = report.Signal(
         week=weeks[-1],
-        probability=current["probability"],
-        base_rate=current["base_rate"],
+        forecasts=forecasts,
         weekly_return=current["weekly_return"],
         threshold=current["threshold"],
         event_now=bool(current["event_now"]),
         beta=float(weekly_beta(value, index["Close"])[weeks[-1]]),
-        fraction=fraction(current),
-        previous_fraction=fraction(previous),
         basket_as_of=basket["as_of"].max(),
         basket_stale=(now - basket["as_of"].max()).days > config.basket_max_age_days,
         weakest=holdings.nsmallest(5, "weekly_return"),
         quantile=config.tail_quantile,
     )
-    oos = walk_forward(panel)
     returns = simulate(
         oos, value, index, config.full_hedge_multiple, config.hedge_cost_bps,
         config.hedge_carry_annual,
     )
-    period = f"{returns.index[0].date()}～{returns.index[-1].date()}"
-    risk_history = oos.set_index("week").eval("probability / base_rate")
-    risk_history[weeks[-1]] = current["probability"] / current["base_rate"]
-    index_weekly = index["Close"].resample("W-FRI").last().dropna().pct_change()
+    log = tracking.settle(
+        tracking.empty() if log is None else log, prices, config.index_ticker, weeks[-1],
+        config.hedge_cost_bps, config.hedge_carry_annual,
+    )
     return Analysis(
         signal=signal,
         performance=performance(returns, config.tail_quantile),
-        stats=evaluate(oos),
-        period=period,
+        stats={name: evaluate(rows) for name, rows in oos.items()},
+        period=f"{returns.index[0].date()}～{returns.index[-1].date()}",
         index_level=float(index["Close"][: weeks[-1]].iloc[-1]),
         holdings=holdings,
-        risk_history=risk_history,
-        weekly=returns.assign(index=index_weekly.reindex(returns.index)),
+        risk_history=pd.DataFrame(risk),
+        weekly=returns,
+        log=tracking.record(log, signal, basket, now),
     )
 
 
@@ -116,7 +138,13 @@ def main():
     prices = download_prices(
         [*basket["ticker"], config.index_ticker, config.vix_ticker], config.history_start
     )
-    analysis = analyse(config, basket, prices, now)
+    log = tracking.load(config.tracking_file)
+    dropped = sorted(tracking.pending_tickers(log) - set(prices))
+    try:
+        prices |= download_prices(dropped, config.history_start, attempts=2)
+    except RuntimeError as error:  # 剔除的個股抓不到時，只是晚點才能結算
+        print(error)
+    analysis = analyse(config, basket, prices, now, load_market(config, prices, now), log)
     analysis = analysis._replace(
         signal=replace(
             analysis.signal,
@@ -130,7 +158,7 @@ def main():
         raise RuntimeError(f"行情過舊，最新只到 {signal.week.date()}")
 
     title = report.subject(signal)
-    print(f"# {title}\n\n{report.render_text(signal, table, stats, period)}")
+    print(f"# {title}\n\n{report.render_text(signal, table, stats, period, analysis.log)}")
     files = build_files(config, analysis)
     if args.save:
         args.save.mkdir(parents=True, exist_ok=True)
@@ -142,6 +170,7 @@ def main():
     # 存起來給下次比較異動，抓不到新資料時也能沿用
     if basket is not saved:
         basket.to_csv(config.basket_file, index=False, lineterminator="\n")
+    tracking.save(analysis.log, config.tracking_file)
     if not report.should_send(signal, config.send_when):
         print("本週不需對沖，未寄信")
         return
@@ -159,15 +188,16 @@ def main():
     # 口數會透露組合規模，所以在印出紀錄之後才算，只出現在信裡
     portfolio_value = os.environ.get("PORTFOLIO_VALUE")
     if portfolio_value:
-        count = contracts(
-            float(portfolio_value.replace(",", "")), signal.ratio, analysis.index_level,
-            config.contract_multiplier,
-        )
-        signal = replace(signal, contracts=count)
+        value = float(portfolio_value.replace(",", ""))
+        counts = {
+            name: contracts(value, signal.ratio(name), analysis.index_level, config.contract_multiplier)
+            for name in signal.forecasts
+        }
+        signal = replace(signal, contracts=counts)
         files = build_files(config, analysis._replace(signal=signal))
     mailer.send(
         title,
-        report.render_text(signal, table, stats, period),
+        report.render_text(signal, table, stats, period, analysis.log),
         report.render_html(signal, [f"cid:{name}" for name in files if name.endswith(".png")]),
         files,
     )
