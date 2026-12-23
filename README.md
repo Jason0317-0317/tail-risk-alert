@@ -28,7 +28,15 @@
 
 ## 通知方式
 
-**預設不需要任何設定**：每週開一則 [Issue](../../issues) 並指派給 repo 擁有者，由 GitHub 寄通知到帳號的信箱。沒收到時，請檢查 [GitHub 通知設定](https://github.com/settings/notifications)的 Email 是否開啟。
+**預設不需要任何設定**：每週開一則附圖表的 [Issue](../../issues) 並指派給 repo 擁有者，由 GitHub 寄通知到帳號的信箱。沒收到時，請檢查 [GitHub 通知設定](https://github.com/settings/notifications)的 Email 是否開啟。
+
+信中有三張圖：
+
+- **風險儀表**：本週對沖建議、下週尾部機率，以及近一年的風險走勢
+- **投資組合**：30 檔的權重與本週漲跌（紅漲綠跌），並標出跌幅屬該股歷史最差 5% 的個股
+- **近一年績效**：組合不對沖、對沖後與加權指數的比較
+
+圖檔存在 `charts` 分支，`main` 不受影響。
 
 ### 選用：改由自己的信箱寄出
 
@@ -62,9 +70,11 @@ python -m tail_risk.basket holdings.csv --as-of 2027-01-04
 
 ## 本機執行
 
+圖表需要 Noto Sans CJK TC 字型（Ubuntu：`sudo apt-get install fonts-noto-cjk`）。
+
 ```bash
 pip install -r requirements.txt
-python -m tail_risk --dry-run
+python -m tail_risk --dry-run --save-charts out
 python -m pytest -q
 ```
 

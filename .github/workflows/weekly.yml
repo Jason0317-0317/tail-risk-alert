@@ -11,7 +11,7 @@ on:
         default: false
 
 permissions:
-  contents: read
+  contents: write # 圖表存到 charts 分支
   issues: write # 沒有設定信箱時，用 Issue 通知
 
 jobs:
@@ -24,6 +24,7 @@ jobs:
         with:
           python-version: "3.13"
           cache: pip
+      - run: sudo apt-get update -q && sudo apt-get install -y -q fonts-noto-cjk # 圖表的中文字型
       - run: pip install -r requirements.txt
       - run: python -m tail_risk ${{ inputs.dry_run && '--dry-run' || '' }}
         env:

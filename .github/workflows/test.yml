@@ -15,5 +15,6 @@ jobs:
         with:
           python-version: "3.13"
           cache: pip
+      - run: sudo apt-get update -q && sudo apt-get install -y -q fonts-noto-cjk # 圖表的中文字型
       - run: pip install -r requirements.txt
       - run: python -m pytest -q

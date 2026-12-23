@@ -9,7 +9,7 @@ def missing_settings() -> list[str]:
     return [name for name in REQUIRED if not os.environ.get(name)]
 
 
-def send(subject: str, text: str, html: str) -> None:
+def send(subject: str, text: str, html: str, images: dict[str, bytes]) -> None:
     missing = missing_settings()
     if missing:
         raise RuntimeError(f"缺少寄信設定：{', '.join(missing)}（請在 GitHub Secrets 新增）")
@@ -20,6 +20,10 @@ def send(subject: str, text: str, html: str) -> None:
     message["To"] = os.environ["MAIL_TO"]
     message.set_content(text)
     message.add_alternative(html, subtype="html")
+    for name, png in images.items():  # html 以 cid:名稱 引用
+        message.get_payload()[1].add_related(
+            png, "image", "png", cid=f"<{name}>", filename=f"{name}.png", disposition="inline"
+        )
 
     host = os.environ.get("SMTP_HOST") or "smtp.gmail.com"
     port = int(os.environ.get("SMTP_PORT") or 465)

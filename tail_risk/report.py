@@ -42,7 +42,7 @@ def should_send(signal: Signal, send_when: str) -> bool:
     )
 
 
-def _action(signal: Signal) -> str:
+def action(signal: Signal) -> str:
     now, before = signal.fraction, signal.previous_fraction
     if now == 0:
         return "不需對沖" if before == 0 else "可平掉對沖部位"
@@ -55,13 +55,13 @@ def _action(signal: Signal) -> str:
 
 def subject(signal: Signal) -> str:
     level = f" {signal.ratio:.0%}" if signal.fraction > 0 else ""
-    return f"[尾部風險] {_action(signal)}{level}（{signal.week.date()}）"
+    return f"[尾部風險] {action(signal)}{level}（{signal.week.date()}）"
 
 
 def _summary(signal: Signal) -> list[tuple[str, str]]:
     multiple = signal.probability / signal.base_rate
     rows = [
-        ("本週建議", _action(signal)),
+        ("本週建議", action(signal)),
         ("台指期空單", f"組合市值的 {signal.ratio:.0%}（beta {signal.beta:.2f} × 對沖程度 {signal.fraction:.0%}，上週 {signal.previous_fraction:.0%}）"),
         ("下週尾部機率", f"{signal.probability:.1%}（平常的 {multiple:.1f} 倍）"),
         ("組合本週報酬", f"{signal.weekly_return:+.2%}" + (f"，已屬歷史最差 {signal.quantile:.0%}" if signal.event_now else "")),
@@ -118,7 +118,36 @@ def render_text(signal: Signal, performance, stats, period) -> str:
     return "\n".join(lines) + "\n"
 
 
-def render_html(signal: Signal, performance, stats, period) -> str:
+def _alt(signal: Signal) -> dict[str, str]:
+    """圖片載入失敗或被信箱擋下時顯示的文字。"""
+    return {
+        "risk": f"{action(signal)}，下週尾部機率 {signal.probability:.1%}，對沖程度 {signal.fraction:.0%}",
+        "portfolio": f"投資組合權重與本週漲跌，組合本週 {signal.weekly_return:+.2%}",
+        "performance": "近一年組合、對沖後與加權指數的走勢",
+    }
+
+
+def render_markdown(signal: Signal, performance, stats, period, images: dict[str, str]) -> str:
+    """GitHub Issue 的內文：圖表在前，細節表格在後。"""
+
+    def table(rows, header):
+        lines = [header, ["---"] * len(header), *rows]
+        return "\n".join("| " + " | ".join(line) + " |" for line in lines)
+
+    alt = _alt(signal)
+    parts = [f"![{alt[name]}]({url})" for name, url in images.items()]
+    parts += [
+        "### 對沖細節",
+        table(_summary(signal), ("項目", "數值")),
+        "### 對沖效果回測",
+        _quality(stats, period),
+        table(_performance_rows(performance), HEADERS),
+        "\n".join(f"- {note}" for note in _notes(signal)),
+    ]
+    return "\n\n".join(parts) + "\n"
+
+
+def render_html(signal: Signal, performance, stats, period, images: dict[str, str]) -> str:
     cell = "padding:6px 12px;border-bottom:1px solid #ddd;text-align:left"
     table = '<table style="border-collapse:collapse">'
 
@@ -128,11 +157,15 @@ def render_html(signal: Signal, performance, stats, period) -> str:
     def bullets(items):
         return "<ul>" + "".join(f"<li>{escape(item)}</li>" for item in items) + "</ul>"
 
+    alt = _alt(signal)
+    pictures = "".join(
+        f'<p><img src="{escape(url)}" alt="{escape(alt[name])}" width="720" style="max-width:100%;height:auto"></p>'
+        for name, url in images.items()
+    )
     return (
         '<div style="font-family:sans-serif;font-size:14px;line-height:1.5">'
-        f"<h2>{escape(_action(signal))}</h2>"
+        f"{pictures}<h3>對沖細節</h3>"
         f"{table}{''.join(row(item) for item in _summary(signal)[1:])}</table>"
-        f"<h3>本週最弱個股</h3>{bullets(_weakest(signal))}"
         f"<h3>對沖效果回測</h3><p>{escape(_quality(stats, period))}</p>"
         f"{table}{row(HEADERS, 'th')}{''.join(row(item) for item in _performance_rows(performance))}</table>"
         f"{bullets(_notes(signal))}</div>"

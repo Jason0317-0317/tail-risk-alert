@@ -1,10 +1,12 @@
 import argparse
 import os
 from dataclasses import replace
+from pathlib import Path
+from typing import NamedTuple
 
 import pandas as pd
 
-from . import github_issue, mailer, report
+from . import charts, github_issue, mailer, report
 from .basket import basket_close, load_basket
 from .config import Config, load_config
 from .data import download_prices
@@ -13,7 +15,44 @@ from .hedge import contracts, hedge_fraction, performance, simulate, weekly_beta
 from .model import BASKET, evaluate, predict_week, walk_forward
 
 
-def analyse(config: Config, basket: pd.DataFrame, prices, now: pd.Timestamp):
+class Analysis(NamedTuple):
+    signal: report.Signal
+    performance: pd.DataFrame
+    stats: dict
+    period: str
+    index_level: float
+    holdings: pd.DataFrame  # ticker, name, weight, weekly_return, event_now
+    risk_history: pd.Series  # 每週機率是平常的幾倍
+    weekly: pd.DataFrame  # 每週報酬：none、ml、index 等
+
+
+def weekly_holdings(basket, closes, panel, week) -> pd.DataFrame:
+    """組合每檔的權重與本週漲跌；整週沒有交易的個股報酬為空值。"""
+    returns = {
+        ticker: closes[ticker].resample("W-FRI").last().dropna().pct_change().get(week)
+        for ticker in basket["ticker"]
+    }
+    events = panel[panel["week"] == week].set_index("ticker")["event_now"]
+    return basket[["ticker", "name", "weight"]].assign(
+        weekly_return=basket["ticker"].map(returns).astype(float),
+        event_now=basket["ticker"].map(events).eq(True),
+    )
+
+
+def draw(config: Config, analysis: Analysis) -> dict[str, bytes]:
+    signal = analysis.signal
+    return {
+        "risk": charts.risk_chart(
+            signal, report.action(signal), analysis.risk_history, config.full_hedge_multiple
+        ),
+        "portfolio": charts.portfolio_chart(
+            analysis.holdings, signal.basket_as_of, signal.quantile
+        ),
+        "performance": charts.performance_chart(analysis.weekly),
+    }
+
+
+def analyse(config: Config, basket: pd.DataFrame, prices, now: pd.Timestamp) -> Analysis:
     closes = {ticker: frame["Close"] for ticker, frame in prices.items()}
     index = prices[config.index_ticker]
     value = basket_close(closes, basket, index.index)
@@ -31,8 +70,7 @@ def analyse(config: Config, basket: pd.DataFrame, prices, now: pd.Timestamp):
             hedge_fraction(row["probability"] / row["base_rate"], config.full_hedge_multiple)
         )
 
-    stocks = panel[(panel["week"] == weeks[-1]) & panel["ticker"].isin(basket["ticker"])]
-    weakest = stocks.nsmallest(5, "weekly_return").merge(basket[["ticker", "name"]], on="ticker")
+    holdings = weekly_holdings(basket, closes, panel, weeks[-1])
     signal = report.Signal(
         week=weeks[-1],
         probability=current["probability"],
@@ -45,7 +83,7 @@ def analyse(config: Config, basket: pd.DataFrame, prices, now: pd.Timestamp):
         previous_fraction=fraction(previous),
         basket_as_of=basket["as_of"].max(),
         basket_stale=(now - basket["as_of"].max()).days > config.basket_max_age_days,
-        weakest=weakest[["ticker", "name", "weekly_return", "event_now"]],
+        weakest=holdings.nsmallest(5, "weekly_return"),
         quantile=config.tail_quantile,
     )
     oos = walk_forward(panel)
@@ -54,14 +92,26 @@ def analyse(config: Config, basket: pd.DataFrame, prices, now: pd.Timestamp):
         config.hedge_carry_annual,
     )
     period = f"{returns.index[0].date()}～{returns.index[-1].date()}"
-    index_level = float(index["Close"][: weeks[-1]].iloc[-1])
-    return signal, performance(returns, config.tail_quantile), evaluate(oos), period, index_level
+    risk_history = oos.set_index("week").eval("probability / base_rate")
+    risk_history[weeks[-1]] = current["probability"] / current["base_rate"]
+    index_weekly = index["Close"].resample("W-FRI").last().dropna().pct_change()
+    return Analysis(
+        signal=signal,
+        performance=performance(returns, config.tail_quantile),
+        stats=evaluate(oos),
+        period=period,
+        index_level=float(index["Close"][: weeks[-1]].iloc[-1]),
+        holdings=holdings,
+        risk_history=risk_history,
+        weekly=returns.assign(index=index_weekly.reindex(returns.index)),
+    )
 
 
 def main():
     parser = argparse.ArgumentParser(prog="tail_risk", description="每週尾部風險與對沖提醒")
     parser.add_argument("--config", default="config.yaml")
     parser.add_argument("--dry-run", action="store_true", help="只印出結果，不寄信")
+    parser.add_argument("--save-charts", type=Path, metavar="資料夾", help="把圖表另存成 PNG")
     args = parser.parse_args()
 
     config = load_config(args.config)
@@ -70,13 +120,19 @@ def main():
     prices = download_prices(
         [*basket["ticker"], config.index_ticker, config.vix_ticker], config.history_start
     )
-    signal, table, stats, period, index_level = analyse(config, basket, prices, now)
+    analysis = analyse(config, basket, prices, now)
+    signal, table, stats, period = analysis[:4]
     # 農曆年台股可能連休超過一週，超過兩週才視為資料異常
     if (now - signal.week).days > 14:
         raise RuntimeError(f"行情過舊，最新只到 {signal.week.date()}")
 
     title = report.subject(signal)
     print(f"# {title}\n\n{report.render_text(signal, table, stats, period)}")
+    images = draw(config, analysis)
+    if args.save_charts:
+        args.save_charts.mkdir(parents=True, exist_ok=True)
+        for name, png in images.items():
+            (args.save_charts / f"{name}.png").write_bytes(png)
     if args.dry_run:
         print("dry-run：未寄信")
         return
@@ -86,7 +142,9 @@ def main():
 
     # 三項信箱設定都沒填時改用 GitHub Issue；只填一部分則視為設定錯誤，由 mailer 報錯
     if len(mailer.missing_settings()) == len(mailer.REQUIRED) and github_issue.available():
-        url = github_issue.send(title, report.render_text(signal, table, stats, period))
+        links = github_issue.upload_images(images, str(signal.week.date()))
+        body = report.render_markdown(signal, table, stats, period, links)
+        url = github_issue.send(title, body)
         print(f"已建立 Issue，由 GitHub 寄出通知：{url}")
         return
 
@@ -94,14 +152,15 @@ def main():
     portfolio_value = os.environ.get("PORTFOLIO_VALUE")
     if portfolio_value:
         count = contracts(
-            float(portfolio_value.replace(",", "")), signal.ratio, index_level,
+            float(portfolio_value.replace(",", "")), signal.ratio, analysis.index_level,
             config.contract_multiplier,
         )
         signal = replace(signal, contracts=count)
     mailer.send(
         title,
         report.render_text(signal, table, stats, period),
-        report.render_html(signal, table, stats, period),
+        report.render_html(signal, table, stats, period, {name: f"cid:{name}" for name in images}),
+        images,
     )
     print("已寄出通知信")
 

@@ -1,5 +1,6 @@
 import io
 import json
+import urllib.error
 from datetime import date
 
 import numpy as np
@@ -7,7 +8,7 @@ import pandas as pd
 import pytest
 
 from tail_risk import github_issue, mailer, model, report
-from tail_risk.__main__ import analyse
+from tail_risk.__main__ import analyse, draw
 from tail_risk.basket import basket_close, load_basket, rebalance, select
 from tail_risk.config import load_config
 from tail_risk.features import FEATURES, weekly_frame
@@ -159,7 +160,7 @@ def test_simulation_trades_at_next_open():
 
 
 def test_full_analysis(result):
-    signal, table, stats, _, _ = result
+    signal, table, stats = result[:3]
     assert signal.week == pd.Timestamp("2024-05-31")
     assert 0 < signal.probability < 1 and 0 <= signal.fraction <= 1
     assert signal.beta == pytest.approx(1.2, abs=0.25)
@@ -187,7 +188,7 @@ def test_report_covers_opening_and_closing_a_hedge(result):
     assert report.should_send(opened, "alert") and "建立對沖" in report.subject(opened)
     assert "口" not in report.render_text(opened, *rest[:3])
     assert "放空 3 口" in report.render_text(replace(opened, contracts=3), *rest[:3])
-    assert "請更新 basket.csv" in report.render_html(replace(opened, basket_stale=True), *rest[:3])
+    assert "請更新 basket.csv" in report.render_html(replace(opened, basket_stale=True), *rest[:3], {})
 
 
 def test_mail_is_sent_with_login(monkeypatch):
@@ -213,30 +214,109 @@ def test_mail_is_sent_with_login(monkeypatch):
     for key, value in {"SMTP_USER": "a@example.com", "SMTP_PASSWORD": "pw",
                        "MAIL_TO": "b@example.com", "SMTP_HOST": "", "SMTP_PORT": ""}.items():
         monkeypatch.setenv(key, value)
-    mailer.send("主旨", "內文", "<p>內文</p>")
+    mailer.send("主旨", "內文", '<img src="cid:risk">', {"risk": b"png"})
     assert calls[:2] == [("smtp.gmail.com", 465), ("a@example.com", "pw")]
     assert calls[2]["To"] == "b@example.com" and calls[2]["Subject"] == "主旨"
+    image = next(part for part in calls[2].walk() if part.get_content_type() == "image/png")
+    assert image["Content-ID"] == "<risk>" and image.get_content() == b"png"
 
 
 def test_missing_mail_settings_fail_loudly(monkeypatch):
     for key in mailer.REQUIRED:
         monkeypatch.delenv(key, raising=False)
     with pytest.raises(RuntimeError, match="SMTP_PASSWORD"):
-        mailer.send("s", "t", "h")
+        mailer.send("s", "t", "h", {})
 
 
-def test_issue_is_assigned_to_owner(monkeypatch):
-    sent = []
+class FakeGitHub:
+    """記錄呼叫，並模擬 charts 分支是否已存在。"""
 
-    def fake_urlopen(request, timeout):
-        sent.append(request)
-        return io.BytesIO(b'{"html_url": "https://example.com/1"}')
+    def __init__(self, branch_exists):
+        self.branch_exists, self.calls = branch_exists, []
 
-    monkeypatch.setattr(github_issue.urllib.request, "urlopen", fake_urlopen)
+    def __call__(self, request, timeout):
+        path = request.full_url.split("/repos/owner/repo/")[1]
+        payload = json.loads(request.data) if request.data else None
+        self.calls.append((request.method, path, payload))
+        if path.startswith("git/ref/") and not self.branch_exists:
+            raise urllib.error.HTTPError(request.full_url, 404, "Not Found", {}, None)
+        reply = {"sha": path.split("/")[-1], "object": {"sha": "parent"}, "tree": {"sha": "old"},
+                 "html_url": "https://example.com/1"}
+        return io.BytesIO(json.dumps(reply).encode())
+
+
+@pytest.fixture
+def github(monkeypatch):
     monkeypatch.setenv("GITHUB_TOKEN", "t")
     monkeypatch.setenv("GITHUB_REPOSITORY", "owner/repo")
+
+    def install(branch_exists=True):
+        fake = FakeGitHub(branch_exists)
+        monkeypatch.setattr(github_issue.urllib.request, "urlopen", fake)
+        return fake
+
+    return install
+
+
+def test_issue_is_assigned_to_owner(github):
+    fake = github()
     assert github_issue.available()
     assert github_issue.send("主旨", "內文") == "https://example.com/1"
-    body = json.loads(sent[0].data)
-    assert sent[0].full_url.endswith("/repos/owner/repo/issues")
+    method, path, body = fake.calls[0]
+    assert (method, path) == ("POST", "issues")
     assert body["title"] == "主旨" and body["assignees"] == ["owner"] and "內文" in body["body"]
+
+
+@pytest.mark.parametrize("exists", [True, False])
+def test_charts_go_to_their_own_branch(github, exists):
+    fake = github(exists)
+    links = github_issue.upload_images({"risk": b"png"}, "2026-12-18")
+    assert links == {
+        "risk": "https://raw.githubusercontent.com/owner/repo/commits/2026-12-18/risk.png"
+    }
+    commit = next(p for _, path, p in fake.calls if path == "git/commits")
+    tree = next(p for _, path, p in fake.calls if path == "git/trees")
+    assert commit["parents"] == (["parent"] if exists else [])
+    assert tree.get("base_tree") == ("old" if exists else None)  # 保留先前每週的圖
+    method, path, _ = fake.calls[-1]
+    assert (method, path) == (("PATCH", "git/refs/heads/charts") if exists else ("POST", "git/refs"))
+    assert not any("main" in path for _, path, _ in fake.calls)
+
+
+# ---- 圖表 ----
+
+def test_holdings_list_every_stock_even_without_trades(market):
+    prices, basket = market
+    halted = prices | {"S3": prices["S3"][:"2024-05-20"]}
+    holdings = analyse(CONFIG, basket, halted, NOW).holdings.set_index("ticker")
+    assert len(holdings) == 12
+    assert np.isnan(holdings.loc["S3", "weekly_return"]) and not holdings.loc["S3", "event_now"]
+    close = prices["S1"]["Close"]
+    assert holdings.loc["S1", "weekly_return"] == pytest.approx(
+        close["2024-05-31"] / close["2024-05-24"] - 1
+    )
+
+
+def test_charts_render_in_every_state(result):
+    from dataclasses import replace
+
+    halted = result.holdings.assign(weekly_return=np.nan, event_now=False)
+    quiet = replace(result.signal, fraction=0.0, previous_fraction=0.0)
+    calm = result.risk_history * 0.1
+    for case in (result, result._replace(signal=quiet, holdings=halted, risk_history=calm)):
+        images = draw(CONFIG, case)
+        assert list(images) == ["risk", "portfolio", "performance"]
+        assert all(png.startswith(b"\x89PNG") for png in images.values())
+
+
+def test_risk_history_ends_with_this_weeks_signal(result):
+    signal = result.signal
+    assert result.risk_history.index[-1] == signal.week
+    assert result.risk_history.iloc[-1] == pytest.approx(signal.probability / signal.base_rate)
+    assert result.risk_history.index.is_monotonic_increasing
+
+
+def test_markdown_puts_charts_first(result):
+    body = report.render_markdown(*result[:4], {"risk": "https://example.com/risk.png"})
+    assert body.startswith("![") and "(https://example.com/risk.png)" in body
+    assert "| 本週建議 |" in body and "口" not in body
