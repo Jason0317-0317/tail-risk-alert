@@ -208,6 +208,31 @@ def draw_simulation(figure, height: float, holdings: pd.DataFrame, steps: list[s
             )
 
 
+def draw_history(figure, height: float, history: pd.DataFrame, title: str, labels: dict[str, str]) -> None:
+    """模擬績效的每日走勢，起點為 100。前兩欄是 30 檔的兩種做法，其餘是對照。"""
+    colors = dict(zip(history.columns, (BLUE, ORANGE, GRAY, MUTED)))
+    start = history.index[0] - pd.Timedelta(days=1)
+    value = 100 * pd.concat([pd.DataFrame(1.0, index=[start], columns=history.columns), history])
+    _title(figure, height, title, "起點 100 元，每日收盤", 0.2)
+    ax = figure.add_axes((0.08, 0.09, 0.67, 0.72))
+    ax.grid(axis="y")
+    ax.set_xlim(value.index[0], value.index[-1])
+    # 對照先畫；單純持有畫粗一點墊在下面，兩條線重疊時都看得到
+    for name in reversed(history.columns):
+        line = value[name].dropna()
+        ax.plot(line.index, line, color=colors[name], lw=5 if colors[name] == ORANGE else 2)
+    ends = value.ffill().iloc[-1]
+    for name in reversed(history.columns):
+        _end_dot(ax, value.index[-1], ends[name], colors[name])
+    _end_labels(
+        ax,
+        [(ends[n], f"{labels[n]}\n{ends[n] - 100:+.1f}%", colors[n], colors[n] in (BLUE, ORANGE)) for n in history],
+        0.13,
+    )
+    ax.xaxis.set_major_locator(mdates.AutoDateLocator(minticks=3, maxticks=6))
+    ax.xaxis.set_major_formatter(mdates.DateFormatter("%m/%d" if len(value) < 200 else "%Y/%m"))
+
+
 def draw_performance(figure, height: float, weekly: pd.DataFrame, labels: dict[str, str]) -> None:
     """weekly 是每週報酬。畫近一年、起點為 100 的走勢。"""
     names = [name for name in COLORS if name in weekly]

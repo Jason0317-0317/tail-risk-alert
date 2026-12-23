@@ -38,9 +38,11 @@ def latest_basket(config, saved: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFra
     抓不到或資料異常時沿用上次的組合，來源為 None，週報會標示資料日。
     """
     try:
-        positions, sources = holdings.latest(config.holdings_url, config.etfs)
-        as_of = sources["day"].min()
-        basket = select(positions, config.top_n, as_of)
+        positions, sources = holdings.latest(config.holdings_url, config.etfs, config.watch_etfs)
+        as_of = sources.loc[sources["kind"] == holdings.SELECTED, "day"].min()
+        basket = select(positions[positions["etf"].isin(config.etfs)], config.top_n, as_of)
+        inside = positions[positions["ticker"].isin(basket["ticker"])].groupby("etf")["value"].sum()
+        sources["overlap"] = sources["etf"].map(inside).fillna(0) / sources["value"]
         if as_of < saved["as_of"].max().date():
             raise ValueError(f"網站的資料日 {as_of} 比上次還舊")
         symbols = {symbol.split(".")[0]: symbol for symbol in saved["ticker"]}

@@ -9,7 +9,7 @@ import pandas as pd
 from . import github_issue, mailer, pdf, report, simulation, tracking
 from .basket import changes, latest_basket, load_basket
 from .config import Config, load_config
-from .data import download_prices, fill_index
+from .data import download_prices, fill_index, fill_stock
 from .features import MARKET_TICKERS, build_panel, market_features
 from .hedge import contracts, hedge_fraction, performance, simulate
 from .model import CURRENT, MARKET, evaluate, new_model, predict_week, walk_forward
@@ -62,7 +62,14 @@ def update_simulation(config: Config, saved, basket, prices, now: pd.Timestamp):
     except RuntimeError as error:
         print(f"模擬持股本週沒有更新：{error}")
         return log, None
+    try:  # 走勢圖還要用到已經賣掉的個股；下市後可能抓不到，不該影響其他部分
+        prices |= download_prices(sorted({*log["ticker"]} - set(prices)), config.history_start, attempts=2)
+    except RuntimeError as error:
+        print(f"模擬績效本週沒有走勢圖：{error}")
     until = (now - pd.Timedelta(hours=6)).normalize()  # 台股 13:30 收盤，之後才有當天的收盤價
+    days = simulation.trading_days(saved, prices)
+    days = days[(days >= log["date"].min()) & (days <= until)]
+    prices = {ticker: fill_stock(ticker, frame, days) for ticker, frame in prices.items()}
     # 用上次存下的組合調整，它在交易日之前就已公布
     log = simulation.update(log, saved, prices, config, until)
     if log.empty:

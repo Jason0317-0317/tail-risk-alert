@@ -79,15 +79,6 @@ def _notes(page, y: float, notes: list[str]) -> float:
     return y
 
 
-def _figures(page, top: float, items) -> None:
-    """一排重點數字，items 是（名稱, 數字）。"""
-    for i, (label, value) in enumerate(items):
-        x = 0.07 + 0.86 * i / len(items)
-        color = charts.UP if value.startswith("+") else charts.DOWN if value.startswith("-") else charts.INK
-        page.text(x, 1 - top / A4[1], label, fontsize=10, color=charts.MUTED, va="center")
-        page.text(x, 1 - (top + 0.32) / A4[1], value, fontsize=16, fontweight="bold", color=color, va="center")
-
-
 def _save(document, page) -> bytes:
     """把一頁寫進 PDF，並回傳同一頁的 PNG。"""
     document.savefig(page)
@@ -121,31 +112,43 @@ def build(analysis, full_multiple: float) -> tuple[bytes, list[bytes]]:
         )
         images.append(_save(document, page))
 
+        simulated = analysis.simulated
         page = _page(week, 3)
-        if (simulated := analysis.simulated) is None:
-            _notes(page, 1.1, [report.NO_SIMULATION])
+        if simulated is None or simulated.history is None:
+            _notes(page, 1.1, [report.NO_SIMULATION if simulated is None else report.NO_HISTORY])
         else:
-            page.text(0.07, 1 - 0.9 / A4[1], "模擬持股：目前比例與下次調整", fontsize=15, fontweight="bold", va="center")
-            _figures(page, 1.35, report.simulation_figures(simulated))
-            steps = [report.next_step(row) for row in simulated.holdings.itertuples()]
-            charts.draw_simulation(_block(page, 2.0, 8.25), 8.25, simulated.holdings, steps)
-            _notes(page, 10.4, report.simulation_notes(simulated))
+            labels = {name: report.history_label(name) for name in simulated.history}
+            charts.draw_history(_block(page, 0.75, 5.2), 5.2, simulated.history, report.history_title(simulated), labels)
+            bottom = _table(
+                page, 6.6, "模擬績效比較", report.HISTORY_HEADERS, report.history_rows(simulated),
+                (0.28, 0.17, 0.18, 0.17, 0.20), right=(1, 2, 3, 4),
+            )
+            _notes(page, bottom + 0.1, report.history_notes(simulated))
         images.append(_save(document, page))
 
         page = _page(week, 4)
-        sources = analysis.sources
-        if rows := report.source_rows(sources):
-            bottom = _table(
-                page, 1.1, report.source_title(sources), report.SOURCE_HEADERS, rows,
-                (0.18, 0.10, 0.20, 0.09, 0.14, 0.11, 0.18), right=(3, 4, 5, 6),
-            )
+        if simulated is None:
+            _notes(page, 1.1, [report.NO_SIMULATION])
         else:
-            page.text(0.07, 1 - 1.1 / A4[1], report.source_title(sources), fontsize=14, fontweight="bold", va="center")
-            bottom = 1.4
-        _notes(page, bottom + 0.1, report.source_notes(signal, sources))
+            page.text(0.07, 1 - 0.9 / A4[1], "模擬持股：目前比例與下次調整", fontsize=15, fontweight="bold", va="center")
+            steps = [report.next_step(row) for row in simulated.holdings.itertuples()]
+            charts.draw_simulation(_block(page, 1.2, 9.0), 9.0, simulated.holdings, steps)
+            _notes(page, 10.4, report.simulation_notes(simulated))
         images.append(_save(document, page))
 
         page = _page(week, 5)
+        sources, bottom = analysis.sources, 1.4
+        widths, right = (0.22, 0.09, 0.20, 0.07, 0.13, 0.12, 0.17), (3, 4, 5, 6)
+        if rows := report.source_rows(sources):
+            bottom = _table(page, 1.0, report.source_title(sources), report.SOURCE_HEADERS, rows, widths, 0.25, 9.5, right)
+        else:
+            page.text(0.07, 1 - 1.1 / A4[1], report.source_title(sources), fontsize=14, fontweight="bold", va="center")
+        if rows := report.watch_rows(sources):
+            bottom = _table(page, bottom + 0.25, report.watch_title(sources), report.WATCH_HEADERS, rows, widths, 0.25, 9.5, right)
+        _notes(page, bottom + 0.05, report.source_notes(signal, sources))
+        images.append(_save(document, page))
+
+        page = _page(week, 6)
         header = ("項目", *(report.MODELS[name] for name in signal.forecasts))
         bottom = _table(page, 1.1, "對沖細節", header, report.summary_rows(signal), (0.22, 0.39, 0.39))
         if rows := report.change_rows(signal):
@@ -154,7 +157,7 @@ def build(analysis, full_multiple: float) -> tuple[bytes, list[bytes]]:
         _notes(page, bottom + 0.1, report.notes(signal))
         images.append(_save(document, page))
 
-        page = _page(week, 6)
+        page = _page(week, 7)
         log = analysis.log
         bottom = 1.1
         if rows := report.tracking_rows(log):

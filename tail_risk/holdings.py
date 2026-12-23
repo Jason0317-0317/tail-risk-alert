@@ -1,4 +1,4 @@
-"""彙整 14 檔主動 ETF 的最新持股。
+"""彙整主動 ETF 的最新持股。
 
 股數以各投信官網為準；籌碼小宇（整理自公開資訊的網站）用來核對，
 並在某家官網抓不到或資料不完整時當備援。
@@ -14,6 +14,7 @@ from . import issuers
 from .issuers import Fund
 
 OFFICIAL, BACKUP = "投信官網", "籌碼小宇（備援）"
+SELECTED = "市值型"  # 列入選股的 ETF 類型
 
 
 def fetch(url: str) -> str:
@@ -83,37 +84,51 @@ def compare(official: Fund, backup: Fund | None) -> str:
     return "一致" if different == 0 else f"{different} 檔不同"
 
 
-def combine(official: dict[str, Fund], backup: dict[str, Fund], etfs: list[str]):
-    """回傳 (持股明細, 各 ETF 的資料來源)。少任何一檔都報錯，因為會讓整份排名失真。"""
+def _choose(code: str, ours: Fund | None, theirs: Fund | None) -> tuple[Fund, str, str] | None:
+    """決定一檔 ETF 用哪個來源，回傳 (持股, 來源, 核對結果)；兩邊都沒有時為 None。"""
+    if ours is not None:
+        check = compare(ours, theirs)
+        # 同一天的市值少了 5% 以上，代表官網頁面沒有讀完整
+        short = check.endswith("不同") and theirs is not None and ours.day == theirs.day
+        if not short or ours.rows["value"].sum() >= 0.95 * theirs.rows["value"].sum():
+            return ours, OFFICIAL, check
+        print(f"{code} 的官網資料不完整，改用備援")
+    return None if theirs is None else (theirs, BACKUP, "—")
+
+
+def combine(official: dict[str, Fund], backup: dict[str, Fund], etfs: list[str], watch: dict[str, str] = {}):
+    """回傳 (持股明細, 各 ETF 的資料來源)。
+
+    etfs 少任何一檔都報錯，因為會讓整份排名失真；watch 只供參考，抓不到就略過。
+    """
     positions, sources = [], []
-    for code in etfs:
-        ours, theirs = official.get(code), backup.get(code)
-        origin, check = OFFICIAL, ""
-        if ours is not None:
-            check = compare(ours, theirs)
-            # 同一天的市值少了 5% 以上，代表官網頁面沒有讀完整
-            if check.endswith("不同") and theirs is not None and ours.day == theirs.day:
-                if ours.rows["value"].sum() < 0.95 * theirs.rows["value"].sum():
-                    print(f"{code} 的官網資料不完整，改用備援")
-                    ours = None
-        if ours is None:
-            if theirs is None:
-                raise ValueError(f"{code} 的官網與備援都沒有資料")
-            ours, origin, check = theirs, BACKUP, "—"
-        rows = ours.rows[["ticker", "name", "value"]]
+    for code in [*etfs, *watch]:
+        theirs = backup.get(code)
+        chosen = _choose(code, official.get(code), theirs)
+        if chosen is None:
+            if code in watch:
+                print(f"{code} 沒有資料，本週不列出")
+                continue
+            raise ValueError(f"{code} 的官網與備援都沒有資料")
+        fund, origin, check = chosen
+        rows = fund.rows[["ticker", "name", "value"]]
         if theirs is not None:  # 各家寫法不同，統一用備援網站的簡稱
             names = theirs.rows.set_index("ticker")["name"]
             rows = rows.assign(name=rows["ticker"].map(names).fillna(rows["name"]))
         positions.append(rows.assign(etf=code))
-        sources.append((code, ours.day, origin, len(rows), rows["value"].sum(), check))
-    table = pd.DataFrame(sources, columns=["etf", "day", "source", "count", "value", "check"])
+        kind = watch.get(code, SELECTED)
+        sources.append((code, fund.day, origin, len(rows), rows["value"].sum(), check, kind))
+    table = pd.DataFrame(sources, columns=["etf", "day", "source", "count", "value", "check", "kind"])
     return pd.concat(positions, ignore_index=True), table
 
 
-def latest(url: str, etfs: list[str]):
+def latest(url: str, etfs: list[str], watch: dict[str, str] = {}):
     try:
-        backup = parse(fetch(url), etfs)
+        backup = parse(fetch(url), [*etfs, *watch])
     except Exception as error:  # 備援網站的錯誤種類很多，抓不到時只用官網
         print(f"籌碼小宇讀取失敗：{type(error).__name__}: {error}")
         backup = {}
-    return combine(add_values(issuers.read_all(etfs)), backup, etfs)
+    funds = issuers.read_all([*etfs, *watch])
+    # 選股用的 ETF 自己算市值，不受參考用的 ETF 影響
+    values = add_values(funds) | add_values({code: fund for code, fund in funds.items() if code in etfs})
+    return combine(values, backup, etfs, watch)

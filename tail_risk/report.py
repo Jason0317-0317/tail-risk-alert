@@ -3,8 +3,9 @@ from html import escape
 
 import pandas as pd
 
-from .holdings import OFFICIAL
+from .holdings import OFFICIAL, SELECTED
 from .issuers import SOURCES
+from .simulation import HOLD, SIMULATED, history_summary
 
 LABELS = {
     "none": "不對沖",
@@ -140,41 +141,68 @@ def change_rows(signal: Signal, limit: int = 9) -> list[tuple[str, ...]]:
 
 
 SOURCE_HEADERS = ("ETF", "資料日", "來源", "檔數", "持股市值", "占合計", "和籌碼小宇核對")
+WATCH_HEADERS = ("ETF", "資料日", "來源", "檔數", "持股市值", "在前 30 大", "和籌碼小宇核對")
+
+
+def _split_sources(sources: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
+    selected = sources["kind"] == SELECTED
+    return sources[selected], sources[~selected]
 
 
 def source_title(sources: pd.DataFrame | None) -> str:
     if sources is None:
         return "投信公布的持股：本週沒有抓到"
-    official = (sources["source"] == OFFICIAL).sum()
-    rest = len(sources) - official
-    return f"投信公布的持股：{official} 檔" + (f"取自官網、{rest} 檔用備援" if rest else "全部取自官網")
+    chosen, _ = _split_sources(sources)
+    official = (chosen["source"] == OFFICIAL).sum()
+    rest = len(chosen) - official
+    return f"列入選股：市值型 {official} 檔" + (f"取自官網、{rest} 檔用備援" if rest else "全部取自官網")
+
+
+def _source_rows(rows: pd.DataFrame, label, share) -> list[tuple[str, ...]]:
+    return [
+        (label(row), f"{row.day:%m/%d}", row.source, f"{row.count_}", f"{row.value:,.0f} 億", f"{share(row):.1%}", row.check)
+        for row in rows.rename(columns={"count": "count_"}).itertuples()
+    ]
+
+
+def _house(code: str) -> str:
+    return f"{code} {SOURCES[code][0]}" if code in SOURCES else code
 
 
 def source_rows(sources: pd.DataFrame | None) -> list[tuple[str, ...]]:
     if sources is None:
         return []
-    total = sources["value"].sum()
-    rows = [
-        (
-            f"{row.etf} {SOURCES[row.etf][0]}" if row.etf in SOURCES else row.etf,
-            f"{row.day:%m/%d}", row.source, f"{row.count_}", f"{row.value:,.0f} 億",
-            f"{row.value / total:.1%}", row.check,
-        )
-        for row in sources.rename(columns={"count": "count_"}).itertuples()
-    ]
+    chosen, _ = _split_sources(sources)
+    total = chosen["value"].sum()
+    rows = _source_rows(chosen, lambda row: _house(row.etf), lambda row: row.value / total)
     return [*rows, ("合計", "", "", "", f"{total:,.0f} 億", "100%", "")]
+
+
+def watch_rows(sources: pd.DataFrame | None) -> list[tuple[str, ...]]:
+    """只供參考的 ETF，附上持股市值有多少落在模擬持股的前 30 大。"""
+    if sources is None:
+        return []
+    _, watched = _split_sources(sources)
+    return _source_rows(watched, lambda row: f"{_house(row.etf)}・{row.kind}", lambda row: row.overlap)
+
+
+def watch_title(sources: pd.DataFrame) -> str:
+    return f"只供參考：其他主動 ETF {len(_split_sources(sources)[1])} 檔，不影響模擬持股"
 
 
 def source_notes(signal: Signal, sources: pd.DataFrame | None) -> list[str]:
     if sources is None:
         return [f"本週抓不到完整的最新持股，沿用 {signal.basket_as_of.date()} 的組合。"]
     return [
-        "把各檔 ETF 的同一支股票市值加總，取前 30 大，按金額比例算出權重，就是模擬持股的目標比例。",
-        "股數來自投信官網，市值用官網公布的金額回推收盤價計算。備援是第三方網站籌碼小宇，只在官網抓不到或不完整時使用。",
+        "列入選股的 ETF，同一支股票市值加總後取前 30 大，按金額比例算出權重，就是模擬持股的目標比例。",
+        "「在前 30 大」是該 ETF 的持股市值，有多少屬於模擬持股的前 30 大，越高代表和模擬持股越像。",
+        "市值用官網公布的金額回推收盤價計算。籌碼小宇是第三方網站，用來核對與備援，"
+        f"也用來提供還沒接上官網的 {sum(reader is None for _, reader, _ in SOURCES.values())} 檔。",
     ]
 
 
 NO_SIMULATION = "本週缺少部分行情，模擬持股沒有更新，下次執行會補上。"
+NO_HISTORY = "本週缺少已賣出個股的行情，沒有畫模擬績效的走勢。"
 
 
 def next_step(row) -> str:
@@ -186,17 +214,43 @@ def next_step(row) -> str:
     return f"買進 {row.step:.1%}" if row.weight == 0 else f"{row.step:+.1%}"
 
 
-def simulation_figures(status) -> list[tuple[str, str]]:
+HISTORY_HEADERS = ("做法", "報酬", "最大回檔", "最差單日", "累計交易成本")
+
+
+def history_label(name: str) -> str:
+    return f"30 檔{name}" if name in (SIMULATED, HOLD) else name
+
+
+def history_rows(status) -> list[tuple[str, ...]]:
+    costs = {SIMULATED: f"{status.cost:.2%}", HOLD: f"{status.first_cost:.2%}"}
     return [
-        ("模擬持股報酬", f"{status.value - 1:+.1%}"),
-        *((f"同期 {name}", f"{value:+.1%}") for name, value in status.benchmarks.items()),
-        ("累計交易成本", f"{status.cost:.2%}"),
+        (history_label(name), f"{row.total:+.1%}", f"{row.drawdown:.1%}", f"{row.worst_day:.1%}", costs.get(name, "未計"))
+        for name, row in history_summary(status.history).iterrows()
     ]
+
+
+def history_title(status) -> str:
+    total = history_summary(status.history)["total"]
+    if status.last_trade == status.start:
+        return f"30 檔持股 {total[SIMULATED]:+.1%}，還沒開始調整"
+    gap = 100 * (total[SIMULATED] - total[HOLD])
+    if abs(gap) < 0.05:
+        return "每週調整和單純持有的報酬相同"
+    return f"每週調整比單純持有{'多賺' if gap > 0 else '少賺'} {abs(gap):.1f} 個百分點"
+
+
+def history_notes(status) -> list[str]:
+    notes = [
+        f"兩種做法都在 {status.start.date()} 開盤買進同樣的 30 檔。每週調整會跟著投信換股，單純持有則買進後完全不動。",
+        f"價格到 {status.day.date()} 收盤，報酬含息。30 檔已扣手續費與交易稅，都不含期貨對沖。",
+    ]
+    if status.last_trade == status.start:
+        notes.insert(1, "目前還沒有做過任何調整，所以兩條線完全重疊，第一次調整後才會分開。")
+    return notes
 
 
 def simulation_notes(status) -> list[str]:
     return [
-        f"{status.start.date()} 起依簡報規則配置，價格到 {status.day.date()} 收盤。報酬含息並已扣手續費與交易稅，不含期貨對沖。",
         f"每週第一個交易日依投信持股調整，偏離不到 1 個百分點就不動（上次 {status.last_trade.date()}）。",
     ]
 
@@ -289,9 +343,12 @@ def render_text(signal: Signal, performance, stats, period, log) -> str:
 def render_holdings(sources, simulated) -> str:
     """執行紀錄用的文字版：投信資料來源與模擬持股。"""
     lines = [source_title(sources), *("- " + " ".join(row) for row in source_rows(sources)), ""]
+    if rows := watch_rows(sources):
+        lines += [watch_title(sources), *("- " + " ".join(row) for row in rows), ""]
     if simulated is None:
         return "\n".join([*lines, NO_SIMULATION]) + "\n"
-    lines += ["模擬持股", "｜".join(" ".join(item) for item in simulation_figures(simulated))]
+    performance = [NO_HISTORY] if simulated.history is None else _lines(HISTORY_HEADERS, history_rows(simulated))
+    lines += ["模擬績效", *performance, "", "模擬持股"]
     lines += [
         f"- {row.name_} {row.ticker}：目前 {row.weight:.1%}｜目標 {row.target:.1%}｜{next_step(row)}"
         for row in simulated.holdings.rename(columns={"name": "name_"}).itertuples()
@@ -310,7 +367,7 @@ def _headline(signal: Signal) -> str:
     return text
 
 
-PAGES = ("摘要", "投資組合", "模擬持股", "投信資料", "細節", "模型比較")
+PAGES = ("摘要", "投資組合", "模擬績效", "模擬持股", "投信資料", "細節", "模型比較")
 
 
 def render_markdown(signal: Signal, images: list[str], online: str | None, download: str) -> str:

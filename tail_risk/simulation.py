@@ -20,8 +20,12 @@ class Status(NamedTuple):
     day: pd.Timestamp  # 收盤價的日期
     value: float  # 目前淨值，起點為 1，含息並已扣成本
     cost: float  # 累計交易成本，占淨值的比例
+    first_cost: float  # 其中第一次買進的成本，也是單純持有的成本
     holdings: pd.DataFrame  # ticker, name, weight, target, change（上次調整後漲跌）, step（下次調整）
-    benchmarks: dict[str, float]  # 同期間的含息報酬
+    history: pd.DataFrame | None  # 每日淨值，起點為 1，每欄一種做法；缺行情時為 None
+
+
+SIMULATED, HOLD = "每週調整", "單純持有"
 
 
 def empty() -> pd.DataFrame:
@@ -63,7 +67,7 @@ def trade_day(log: pd.DataFrame, basket: pd.DataFrame, days: pd.DatetimeIndex):
 
 
 def _drift(log, prices, day, field: str) -> tuple[float, pd.Series, pd.Series]:
-    """上次調整的比例隨股價漲跌到 day 的樣子，回傳 (淨值, 目前比例, 各股漲跌)。"""
+    """log 最後一次調整的比例隨股價漲跌到 day 的樣子，回傳 (淨值, 目前比例, 各股漲跌)。"""
     last = latest(log)
     start = last["date"].iloc[0]
     growth = pd.Series(
@@ -112,6 +116,34 @@ def update(log, basket, prices, config, until: pd.Timestamp) -> pd.DataFrame:
     return log if day is None else rebalance(log, basket, prices, day, config)
 
 
+def history(log, prices, days, benchmarks: dict[str, str]) -> pd.DataFrame:
+    """每日收盤淨值。單純持有是第一天買進後完全不調整，買進成本相同。"""
+    start = log["date"].min()
+    first, days = log[log["date"] == start], days[days >= start]
+
+    def follow(rows_on):
+        return [_drift(rows_on(day), prices, day, "Close")[0] for day in days]
+
+    table = pd.DataFrame(
+        {SIMULATED: follow(lambda day: log[log["date"] <= day]), HOLD: follow(lambda day: first)}, index=days
+    )
+    for name, ticker in benchmarks.items():
+        table[name] = prices[ticker]["Close"].reindex(days) / prices[ticker]["Open"].asof(start)
+    return table
+
+
+def history_summary(table: pd.DataFrame) -> pd.DataFrame:
+    """每種做法的報酬、最大回檔與最差單日，都從起點 1 開始算。缺行情的日子不算單日漲跌。"""
+    path = pd.concat([pd.DataFrame(1.0, index=[table.index[0] - pd.Timedelta(days=1)], columns=table.columns), table])
+    return pd.DataFrame(
+        {
+            "total": path.ffill().iloc[-1] - 1,
+            "drawdown": (path / path.cummax() - 1).min(),
+            "worst_day": path.pct_change(fill_method=None).min(),
+        }
+    )
+
+
 def status(log, newest: pd.DataFrame, prices, config, until: pd.Timestamp) -> Status:
     """用最近收盤價計算目前狀態。newest 是最新投信持股算出的組合，作為目標比例。"""
     days = trading_days(newest, prices)
@@ -125,18 +157,17 @@ def status(log, newest: pd.DataFrame, prices, config, until: pd.Timestamp) -> St
     table["change"] = change.reindex(table.index)
     moves = _adjusts(table["weight"], table["target"], config.rebalance_band)
     table["step"] = (table["target"] - table["weight"]).where(moves, 0)
-    start = log["date"].min()
     return Status(
-        start=start,
+        start=log["date"].min(),
         last_trade=log["date"].max(),
         day=day,
         value=value,
         cost=log.drop_duplicates("date")["cost"].sum(),
+        first_cost=log["cost"].iloc[0],
         holdings=table.rename_axis("ticker").reset_index().sort_values(
             ["weight", "target"], ascending=False, ignore_index=True
         ),
-        benchmarks={
-            name: prices[ticker]["Close"].asof(day) / prices[ticker]["Open"].asof(start) - 1
-            for name, ticker in config.benchmarks.items()
-        },
+        history=history(log, prices, days[days <= day], config.benchmarks)
+        if set(log["ticker"]) <= set(prices)
+        else None,
     )

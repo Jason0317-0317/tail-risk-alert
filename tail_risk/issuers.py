@@ -184,7 +184,7 @@ def _first(site, fund_id):
     return _day(stocks[0]["sdate"]), [(i["A"], i["B"], i["D"], None, i["C"]) for i in stocks]
 
 
-# ETF 代號：（投信, 讀取函式, 該網站使用的基金編號）
+# ETF 代號：（投信, 讀取函式, 該網站使用的基金編號）。沒有讀取函式的改用籌碼小宇
 SOURCES = {
     "00981A": ("統一", _uni, "49YTW"),
     "00403A": ("統一", _uni, "63YTW"),
@@ -200,6 +200,20 @@ SOURCES = {
     "00404A": ("聯博", _ab, "TW00000404A5"),
     "00994A": ("第一金", _first, "182"),
     "00987A": ("台新", _taishin, "00987A"),
+    # 以下不列入選股，只供參考
+    "00406A": ("中信", _ctbc, "00406A"),
+    "00992A": ("群益", _capital, "500"),
+    "00999A": ("野村", _nomura, "00999A"),
+    "00984A": ("安聯", _allianz, "E0001"),
+    "00418A": ("復華", _fuhhwa, "ETF27"),
+    "00416A": ("台新", _taishin, "00416A"),
+    "00408A": ("第一金", _first, "183"),
+    "00400A": ("國泰", None, None),
+    "00401A": ("摩根", None, None),
+    "00996A": ("兆豐", None, None),
+    "00410A": ("永豐", None, None),
+    "00413A": ("玉山", None, None),
+    "00419A": ("施羅德", None, None),
 }
 
 
@@ -237,7 +251,7 @@ def read_all(codes: list[str]) -> dict[str, Fund]:
     """抓得到的才放進結果。同一家投信依序抓，不同投信同時抓。"""
     houses: dict[str, list[str]] = {}
     for code in codes:
-        if code in SOURCES:
+        if code in SOURCES and SOURCES[code][1]:
             houses.setdefault(SOURCES[code][0], []).append(code)
     with ThreadPoolExecutor(len(houses) or 1) as pool:
         groups = pool.map(lambda group: [(code, _try(code)) for code in group], houses.values())

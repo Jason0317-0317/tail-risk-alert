@@ -14,7 +14,7 @@ from tail_risk import basket as basket_module
 from tail_risk import holdings, issuers, pdf, simulation
 from tail_risk.basket import changes, latest_basket, load_basket, select
 from tail_risk.config import load_config
-from tail_risk.data import clean, fill_index
+from tail_risk.data import clean, fill_index, fill_stock
 from tail_risk.features import FEATURES, MARKET_TICKERS, market_features, weekly_frame
 from tail_risk.hedge import contracts, hedge_fraction, performance, simulate
 
@@ -132,7 +132,28 @@ def test_official_shares_come_first_and_are_checked(capsys):
 
 
 def test_every_etf_has_an_official_source():
-    assert set(CONFIG.etfs) == set(issuers.SOURCES)
+    assert {*CONFIG.etfs, *CONFIG.watch_etfs} == set(issuers.SOURCES)
+    assert all(issuers.SOURCES[code][1] for code in CONFIG.etfs)  # 選股用的都直接讀官網
+
+
+def test_watched_etfs_never_change_the_selection(monkeypatch, capsys):
+    from dataclasses import replace
+
+    monkeypatch.setattr(basket_module, "find_symbol", lambda code: f"{code}.TWO")
+    monkeypatch.setattr(issuers, "read_all", lambda codes: {})
+    monkeypatch.setattr(holdings, "fetch", lambda url: site_data())
+    config = replace(CONFIG, etfs=["E1", "E2"], watch_etfs={}, top_n=2)
+    alone, _ = latest_basket(config, saved_basket())
+    watching = replace(config, watch_etfs={"X": "高息", "E9": "科技"})
+    basket, sources = latest_basket(watching, saved_basket())
+    pd.testing.assert_frame_equal(basket, alone)  # X 重押丙，但不影響前 2 大與權重
+    assert sources["etf"].tolist() == ["E1", "E2", "X"] and "E9 沒有資料" in capsys.readouterr().out
+    assert sources["overlap"].tolist() == pytest.approx([1, 40 / 70, 0])
+    assert report.source_title(sources) == "列入選股：市值型 0 檔取自官網、2 檔用備援"
+    assert [row[0] for row in report.watch_rows(sources)] == ["X・高息"]
+    assert report.source_rows(sources)[-1][4] == "180 億"  # 合計不含參考用的
+    with pytest.raises(ValueError, match="重複"):
+        replace(config, watch_etfs={"E1": "高息"})
 
 
 def test_issuer_formats(monkeypatch):
@@ -196,7 +217,7 @@ def saved_basket(as_of="2026-12-07"):
 def test_latest_basket_uses_new_holdings_or_keeps_the_saved_one(monkeypatch):
     from dataclasses import replace
 
-    config = replace(CONFIG, etfs=["E1", "E2"], top_n=2)
+    config = replace(CONFIG, etfs=["E1", "E2"], watch_etfs={}, top_n=2)
     monkeypatch.setattr(basket_module, "find_symbol", lambda code: f"{code}.TWO")
     monkeypatch.setattr(issuers, "read_all", lambda codes: {})
     monkeypatch.setattr(holdings, "fetch", lambda url: site_data())
@@ -285,7 +306,7 @@ def test_current_model_still_runs_without_market_data(world, without_new, monkey
     signal = without_new.signal
     assert list(signal.forecasts) == ["current"] and "新模型" not in report.subject(signal)
     assert report.NO_NEW in report.render_text(signal, *without_new[1:4], without_new.log)
-    assert len(build_files(CONFIG, without_new)) == 7
+    assert len(build_files(CONFIG, without_new)) == 8
 
 
 def test_new_data_does_not_change_the_current_model(result, without_new):
@@ -509,7 +530,7 @@ def test_report_files_render_in_every_state(result):
     for case in (result, result._replace(signal=quiet, holdings=halted, risk_history=calm)):
         files = build_files(CONFIG, case)
         document, *pages = files.values()
-        assert list(files) == ["tail-risk-2024-05-31.pdf", *(f"page-{i}.png" for i in range(1, 7))]
+        assert list(files) == ["tail-risk-2024-05-31.pdf", *(f"page-{i}.png" for i in range(1, 8))]
         assert document.startswith(b"%PDF")
         assert all(page.startswith(b"\x89PNG") for page in pages)
 
@@ -598,7 +619,7 @@ def test_tracking_table_fits_and_reports_totals(result):
     shown = report.tracking_rows(log)
     assert len(shown) == 8 and shown[0][2:4] == ("無資料", "等待結果") and shown[1][3] == "-6.0% 大跌"
     assert "已結算 30 週，其中大跌 30 次" in report.tracking_summary(log, result.stats)
-    assert len(build_files(CONFIG, result._replace(log=log))) == 7
+    assert len(build_files(CONFIG, result._replace(log=log))) == 8
 
 
 # ---- 模擬持股 ----
@@ -670,6 +691,41 @@ def test_simulation_status_shows_drift_and_next_step():
     assert steps == {"A": "不動", "B": "賣出", "C": "買進 42.5%"}
 
 
+def test_buy_and_hold_is_compared_with_weekly_adjustment(result):
+    from dataclasses import replace
+
+    prices = simulated_prices()
+    for column in ("Open", "Close"):
+        prices["B"].loc["2024-06-04":, column] = 50.0  # B 在 6/3 賣出之後才腰斬
+        prices["0050.TW"].loc["2024-05-31":, column] = 110.0
+    config = replace(CONFIG, trade_fee=0.01, trade_tax=0.0)
+    friday, end = pd.Timestamp("2024-05-31"), pd.Timestamp("2024-06-07")
+    log = simulation.update(simulation.empty(), weights("2024-05-24", A=0.5, B=0.5), prices, config, friday)
+    target = weights("2024-05-31", A=0.5, C=0.5)
+    before = simulation.status(log, target, prices, config, friday)
+    assert before.history["單純持有"].tolist() == before.history["每週調整"].tolist() == pytest.approx([0.99] * 5)
+    assert "還沒開始調整" in report.history_title(before) and "完全重疊" in "".join(report.history_notes(before))
+
+    log = simulation.update(log, target, prices, config, end)
+    status = simulation.status(log, target, prices, config, end)
+    last = status.history.iloc[-1]
+    assert last["單純持有"] == pytest.approx(0.99 * 0.75)  # 不調整就一起跌
+    assert last["每週調整"] == pytest.approx(status.value) == pytest.approx(0.99 * 0.99)
+    assert last["0050"] == pytest.approx(1.1)
+    summary = simulation.history_summary(status.history)
+    assert summary.loc["單純持有", "drawdown"] == pytest.approx(0.75 * 0.99 - 1)
+    assert summary.loc["單純持有", "worst_day"] == pytest.approx(-0.25)
+    assert report.history_title(status) == "每週調整比單純持有多賺 23.8 個百分點"
+    assert report.history_rows(status)[1] == ("30 檔單純持有", "-25.8%", "-25.8%", "-25.0%", "1.00%")
+
+    # 已賣出的 B 下市、抓不到行情時，只少了走勢圖
+    del prices["B"]
+    without = simulation.status(log, target, prices, config, end)
+    assert without.history is None and without.value == pytest.approx(status.value)
+    assert report.NO_HISTORY in report.render_holdings(None, without)
+    assert len(build_files(CONFIG, result._replace(simulated=without))) == 8
+
+
 def test_missing_prices_postpone_the_simulation(monkeypatch, capsys):
     def broken(*args, **kwargs):
         raise RuntimeError("無法取得行情：0050.TW")
@@ -688,14 +744,17 @@ def test_simulation_and_sources_appear_in_the_report(result):
     log = simulation.update(simulation.empty(), basket, prices, CONFIG, day)
     status = simulation.status(log, weights("2024-05-31", A=0.3, B=0.7), prices, CONFIG, day)
     sources = pd.DataFrame(
-        [(code, date(2024, 5, 31), holdings.OFFICIAL, 50, 100.0, "一致") for code in CONFIG.etfs],
-        columns=["etf", "day", "source", "count", "value", "check"],
+        [
+            (code, date(2024, 5, 31), holdings.OFFICIAL, 50, 100.0, "一致", CONFIG.watch_etfs.get(code, holdings.SELECTED), 0.8)
+            for code in [*CONFIG.etfs, *CONFIG.watch_etfs]
+        ],
+        columns=["etf", "day", "source", "count", "value", "check", "kind", "overlap"],
     )
-    assert "14 檔全部取自官網" in report.source_title(sources)
+    assert "14 檔全部取自官網" in report.source_title(sources) and "13 檔" in report.watch_title(sources)
     text = report.render_holdings(sources, status)
     assert "A A：目前 50.0%｜目標 30.0%｜-20.0%" in text and "C C：目前 10.0%｜目標 0.0%｜賣出" in text
     assert "萬" not in text and "股數" not in text  # 只用比例表示
-    assert len(build_files(CONFIG, result._replace(sources=sources, simulated=status))) == 7
+    assert len(build_files(CONFIG, result._replace(sources=sources, simulated=status))) == 8
 
 
 # ---- 行情 ----
@@ -719,6 +778,7 @@ def test_missing_index_day_is_filled_from_the_exchange(monkeypatch, capsys):
         return io.BytesIO(json.dumps(answer).encode())
 
     monkeypatch.setattr(data.urllib.request, "urlopen", fake)
+    monkeypatch.setattr(data.time, "sleep", lambda seconds: None)
     filled = fill_index(index, days)
     assert filled.index.equals(days) and len(index) == 2 and "date=20261201&" in urls[0]
     assert filled.loc["2026-12-22", ["Open", "Close"]].tolist() == [39224.14, 38667.49]
@@ -729,4 +789,31 @@ def test_missing_index_day_is_filled_from_the_exchange(monkeypatch, capsys):
         raise OSError("斷線")
 
     monkeypatch.setattr(data.urllib.request, "urlopen", broken)
-    assert fill_index(index, days).equals(index) and "證交所指數讀取失敗" in capsys.readouterr().out
+    assert fill_index(index, days).equals(index) and "證交所資料讀取失敗" in capsys.readouterr().out
+
+
+def test_missing_stock_days_are_filled_and_adjusted_for_dividends(monkeypatch):
+    from tail_risk import data
+
+    def row(day, opening, closing, mark="+"):
+        return [f"115/12/{day}", "1,000", "0", str(opening), "0", "0", str(closing), f"{mark}1.00", "9", ""]
+
+    # 官方股價；12/16 除息，之前的 Yahoo 還原價是官方的 0.9 倍
+    rows = [row(14, 100, 100), row(15, 101, 102), row(16, 90, 92, "X"), row(17, 93, 94), row(18, "--", "--")]
+    monkeypatch.setattr(data.urllib.request, "urlopen", lambda request, timeout: io.BytesIO(json.dumps({"data": rows}).encode()))
+    monkeypatch.setattr(data.time, "sleep", lambda seconds: None)
+    days = pd.DatetimeIndex([f"2026-12-{d}" for d in (14, 15, 16, 17, 18)])
+    yahoo = pd.DataFrame({"Open": [90.0, 93.0], "Close": [90.0, 94.0], "Volume": 1000.0}, index=days[[0, 3]])
+    filled = fill_stock("0050.TW", yahoo, days)
+    assert filled.index.equals(days[:4])  # 12/18 沒有成交，不補
+    assert filled["Close"].tolist() == pytest.approx([90, 102 * 0.9, 92, 94])
+    assert filled.loc["2026-12-15", "Open"] == pytest.approx(101 * 0.9)
+    assert fill_stock("6223.TWO", yahoo, days) is yahoo  # 上櫃不在證交所
+    assert fill_stock("0050.TW", filled, days[:4]) is filled
+
+
+def test_unfilled_gap_is_not_counted_as_a_single_day_move():
+    days = pd.bdate_range("2024-05-27", periods=4)
+    summary = simulation.history_summary(pd.DataFrame({"0050": [1.0, 0.99, np.nan, 0.88]}, index=days))
+    assert summary.loc["0050", "worst_day"] == pytest.approx(-0.01)
+    assert summary.loc["0050", "total"] == pytest.approx(-0.12)

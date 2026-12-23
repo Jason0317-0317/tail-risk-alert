@@ -11,6 +11,7 @@ class Config:
     tracking_file: str
     simulation_file: str
     etfs: list[str]
+    watch_etfs: dict[str, str]  # 代號：類型
     top_n: int
     rebalance_band: float
     basket_max_age_days: int
@@ -29,6 +30,8 @@ class Config:
     send_when: str
 
     def __post_init__(self):
+        if both := set(self.etfs) & set(self.watch_etfs):
+            raise ValueError(f"etfs 與 watch_etfs 重複：{'、'.join(sorted(both))}")
         if not 0 < self.tail_quantile < 0.5:
             raise ValueError("tail_quantile 必須介於 0 和 0.5 之間")
         if self.full_hedge_multiple <= 1:
