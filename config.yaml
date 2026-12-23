@@ -1,9 +1,11 @@
 # ---- 選股（依簡報：14 檔市值型主動 ETF 持股彙整、取前 30 大、金額加權）----
+# 每次執行都自動抓最新持股重算，結果存回 basket.csv
+holdings_url: https://xiaoyu-etf.pages.dev/data.js
 basket_file: basket.csv
 etfs: [00981A, 00403A, 00991A, 00982A, 00985A, 00407A, 00405A, 00980A, 00415A, 00993A, 00995A, 00404A, 00994A, 00987A]
 top_n: 30
-rebalance_band: 0.01        # 權重偏離超過 1 個百分點才調整
-basket_max_age_days: 35     # 持股清單超過這個天數，信中會提醒更新
+rebalance_band: 0.01        # 權重變動超過 1 個百分點才列為需要調整
+basket_max_age_days: 7      # 持股資料超過這個天數，週報會標示資料過舊
 
 # ---- 行情 ----
 index_ticker: ^TWII         # 對沖標的（台指期追蹤的加權指數）

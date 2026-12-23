@@ -11,6 +11,9 @@ LABELS = {
 }
 
 
+STALE = "持股資料停在 {}，可能是連續假期或自動抓取失敗。"
+
+
 @dataclass(frozen=True)
 class Signal:
     week: pd.Timestamp
@@ -26,6 +29,8 @@ class Signal:
     basket_stale: bool
     weakest: pd.DataFrame  # ticker, name, weekly_return, event_now
     quantile: float
+    changes: pd.DataFrame | None = None  # basket.changes 的結果
+    previous_as_of: pd.Timestamp | None = None
     contracts: int | None = None  # 只放進信件，不印到公開的執行紀錄
 
     @property
@@ -79,7 +84,10 @@ def notes(signal: Signal) -> list[str]:
         "期貨有保證金與追繳風險，對沖也可能虧損。本報告僅供研究參考，不構成投資建議。",
     ]
     if signal.basket_stale:
-        items.insert(0, f"持股清單資料日是 {signal.basket_as_of.date()}，已超過一個月，請更新 basket.csv。")
+        items.insert(0, STALE.format(signal.basket_as_of.date()))
+    items.append(
+        f"持股資料日 {signal.basket_as_of.date()}，取自籌碼小宇（整理自證交所、櫃買中心等公開資訊），未逐檔與投信官網核對。"
+    )
     return items
 
 
@@ -89,6 +97,27 @@ def _weakest(signal: Signal) -> list[str]:
         + (f"，屬該股歷史最差 {signal.quantile:.0%}" if row.event_now else "")
         for row in signal.weakest.rename(columns={"name": "name_"}).itertuples()
     ]
+
+
+CHANGE_HEADERS = ("個股", "異動", "上次權重", "本次權重")
+
+
+def change_rows(signal: Signal, limit: int = 9) -> list[tuple[str, ...]]:
+    if signal.changes is None:
+        return []
+    rows = [
+        (
+            f"{row.name_} {row.ticker.split('.')[0]}",
+            row.kind,
+            f"{row.before:.1%}" if row.before else "—",
+            f"{row.after:.1%}" if row.after else "—",
+        )
+        for row in signal.changes.rename(columns={"name": "name_"}).itertuples()
+    ]
+    if len(rows) > limit:
+        rest = len(rows) - limit + 1
+        rows = [*rows[: limit - 1], (f"另有 {rest} 檔", "", "", "")]
+    return rows
 
 
 def performance_rows(performance: pd.DataFrame) -> list[tuple[str, ...]]:
@@ -111,6 +140,8 @@ HEADERS = ("做法", "最差尾部週平均", "最差單週", "最大回檔", "�
 def render_text(signal: Signal, performance, stats, period) -> str:
     lines = [f"{key}：{value}" for key, value in summary_rows(signal)]
     lines += ["", "本週最弱個股", *[f"- {item}" for item in _weakest(signal)]]
+    if rows := change_rows(signal):
+        lines += ["", "持股異動", *["- " + " ".join(row) for row in rows]]
     lines += ["", "對沖效果回測", quality(stats, period)]
     for label, *values in performance_rows(performance):
         lines.append(f"- {label}：" + "｜".join(f"{h} {v}" for h, v in zip(HEADERS[1:], values)))
@@ -121,7 +152,7 @@ def render_text(signal: Signal, performance, stats, period) -> str:
 def _headline(signal: Signal) -> str:
     text = f"下週尾部機率 {signal.probability:.1%}，是平常的 {signal.probability / signal.base_rate:.1f} 倍。"
     if signal.basket_stale:
-        text += "持股清單已超過一個月，請更新。"
+        text += STALE.format(signal.basket_as_of.date())
     return text
 
 

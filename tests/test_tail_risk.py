@@ -9,8 +9,9 @@ import pytest
 
 from tail_risk import github_issue, mailer, model, report
 from tail_risk.__main__ import analyse, build_files
-from tail_risk import pdf
-from tail_risk.basket import basket_close, load_basket, rebalance, select
+from tail_risk import basket as basket_module
+from tail_risk import holdings, pdf
+from tail_risk.basket import basket_close, changes, latest_basket, load_basket, select
 from tail_risk.config import load_config
 from tail_risk.features import FEATURES, weekly_frame
 from tail_risk.hedge import contracts, hedge_fraction, performance, simulate, weekly_beta
@@ -39,7 +40,7 @@ def market():
     prices[CONFIG.vix_ticker] = pd.DataFrame({"Open": 1600 * vol, "Close": 1600 * vol}, index=days)
     basket = pd.DataFrame(
         {"ticker": [f"S{i}" for i in range(12)], "name": [f"股{i}" for i in range(12)],
-         "weight": 1 / 12, "etf_count": 14, "as_of": pd.Timestamp("2024-05-20")}
+         "weight": 1 / 12, "etf_count": 14, "as_of": pd.Timestamp("2024-05-30")}
     )
     return prices, basket
 
@@ -52,39 +53,76 @@ def result(market):
 
 # ---- 選股 ----
 
-def holdings():
+def site_data(**overrides):
+    """仿照資料來源網站的格式。"""
+    def fund(code, day, holdings):
+        items = [{"code": c, "name": n, "value": v, "clear": v == 0} for c, n, v in holdings]
+        return {"code": code, "date": day, "scale": 110, "holdings": items}
+
+    funds = {
+        "E1": fund("E1", "20261222", [("1111", "甲*", 60), ("2222", "乙", 50)]),
+        "E2": fund("E2", "20261221", [("1111", "甲", 40), ("3333", "丙", 30), ("2222", "乙", 0)]),
+        "X": fund("X", "20261222", [("3333", "丙", 100)]),
+    } | overrides
+    return "window.DATA = " + json.dumps({"etfs": list(funds.values())}) + ";\nwindow.OTHER = 1;"
+
+
+def test_selection_follows_the_presentation_formula():
+    positions, as_of = holdings.parse(site_data(), ["E1", "E2"])
+    assert as_of == date(2026, 12, 21)  # 以最舊的一檔為準
+    chosen = select(positions, 2, as_of)
+    assert chosen["ticker"].tolist() == ["1111", "2222"]  # 不計入名單外的 X
+    assert chosen["name"].tolist() == ["甲", "乙"]
+    assert chosen["weight"].tolist() == pytest.approx([100 / 150, 50 / 150], abs=1e-6)
+    assert chosen["etf_count"].tolist() == [2, 1]  # 已出清的不算
+
+
+def test_incomplete_or_odd_holdings_are_rejected():
+    with pytest.raises(ValueError, match="E9"):
+        holdings.parse(site_data(), ["E1", "E9"])
+    broken = {"code": "E2", "date": "20261222", "scale": 110,
+              "holdings": [{"code": "1111", "name": "甲", "value": 0.4}]}
+    with pytest.raises(ValueError, match="不合理"):
+        holdings.parse(site_data(E2=broken), ["E1", "E2"])
+
+
+def saved_basket(as_of="2026-12-07"):
     return pd.DataFrame(
-        [("E1", "1111.TW", "甲", 60), ("E2", "1111.TW", "甲", 40), ("E1", "2222.TW", "乙", 50),
-         ("E2", "3333.TW", "丙", 10), ("X", "3333.TW", "丙", 999)],
-        columns=["etf", "ticker", "name", "value"],
+        {"ticker": ["1111.TW", "4444.TWO"], "name": ["甲", "丁"], "weight": [0.6, 0.4],
+         "etf_count": 2, "as_of": pd.Timestamp(as_of)}
     )
 
 
-def test_select_sums_chosen_etfs_and_keeps_top_n():
-    chosen = select(holdings(), ["E1", "E2"], 2, date(2026, 12, 7))
-    assert chosen["ticker"].tolist() == ["1111.TW", "2222.TW"]
-    assert chosen["weight"].tolist() == pytest.approx([100 / 150, 50 / 150])
-    assert chosen["etf_count"].tolist() == [2, 1]
+def test_latest_basket_uses_new_holdings_or_keeps_the_saved_one(monkeypatch):
+    from dataclasses import replace
+
+    config = replace(CONFIG, etfs=["E1", "E2"], top_n=2)
+    monkeypatch.setattr(basket_module, "find_symbol", lambda code: f"{code}.TWO")
+    monkeypatch.setattr(holdings, "fetch", lambda url: site_data())
+    assert latest_basket(config, saved_basket())["ticker"].tolist() == ["1111.TW", "2222.TWO"]
+
+    newer = saved_basket("2026-12-31")
+    assert latest_basket(config, newer) is newer  # 網站倒退回舊資料
+    monkeypatch.setattr(holdings, "fetch", lambda url: "<html>維護中</html>")
+    old = saved_basket()
+    assert latest_basket(config, old) is old
 
 
-def test_select_rejects_missing_etf():
-    with pytest.raises(ValueError, match="E3"):
-        select(holdings(), ["E1", "E3"], 2, date(2026, 12, 7))
+def test_changes_list_only_what_needs_action():
+    old = pd.DataFrame({"ticker": list("ABCD"), "name": list("ABCD"), "weight": [0.40, 0.30, 0.20, 0.10]})
+    new = pd.DataFrame({"ticker": list("ABCE"), "name": list("ABCE"), "weight": [0.45, 0.305, 0.17, 0.075]})
+    table = changes(old, new, 0.01)
+    assert list(zip(table["ticker"], table["kind"])) == [
+        ("E", "新進"), ("D", "剔除"), ("A", "加重"), ("C", "減輕")
+    ]
+    assert changes(old, old, 0.01).empty
 
 
-def test_rebalance_keeps_small_deviations():
-    old = pd.DataFrame({"ticker": ["A", "B", "OUT"], "weight": [0.505, 0.30, 0.195]})
-    new = pd.DataFrame({"ticker": ["A", "B", "IN"], "weight": [0.50, 0.35, 0.15]})
-    assert rebalance(old, new, 0.01)["weight"].tolist() == pytest.approx(
-        np.array([0.505, 0.35, 0.15]) / 1.005, abs=1e-6
-    )
-
-
-def test_basket_matches_presentation():
-    basket = load_basket(CONFIG.basket_file).set_index("ticker")
+def test_saved_basket_is_complete():
+    basket = load_basket(CONFIG.basket_file)
     assert len(basket) == CONFIG.top_n and len(CONFIG.etfs) == 14
-    assert basket.loc["2330.TW", "weight"] == pytest.approx(0.1790, abs=5e-5)
-    assert basket["weight"].head(5).sum() == pytest.approx(0.4932, abs=1e-4)
+    assert basket["weight"].sum() == pytest.approx(1)
+    assert basket["ticker"].str.fullmatch(r"\d{4}\.TWO?").all()
 
 
 def test_unlisted_stock_weight_is_redistributed():
@@ -189,7 +227,7 @@ def test_report_covers_opening_and_closing_a_hedge(result):
     assert report.should_send(opened, "alert") and "建立對沖" in report.subject(opened)
     assert "口" not in report.render_text(opened, *rest[:3])
     assert "放空 3 口" in report.render_text(replace(opened, contracts=3), *rest[:3])
-    assert any("請更新 basket.csv" in note for note in report.notes(replace(opened, basket_stale=True)))
+    assert any("持股資料停在" in note for note in report.notes(replace(opened, basket_stale=True)))
 
 
 def test_mail_is_sent_with_login(monkeypatch):
@@ -364,3 +402,16 @@ def test_wrap_keeps_text_and_never_starts_with_punctuation():
     lines = pdf._wrap(text, 24)
     assert "".join(lines) == text and len(lines) > 5
     assert not any(line.startswith("，") for line in lines)
+
+
+def test_changes_appear_in_the_report(result):
+    from dataclasses import replace
+
+    old = result.holdings.assign(weight=1 / 11).iloc[1:]
+    moved = replace(result.signal, changes=changes(old, result.holdings, 0.001),
+                    previous_as_of=pd.Timestamp("2024-05-13"))
+    rows = report.change_rows(moved)
+    assert rows[0][:3] == ("股0 S0", "新進", "—")
+    assert len(rows) == 9 and rows[-1][0] == "另有 4 檔"
+    assert "持股異動" in report.render_text(moved, *result[1:4])
+    assert build_files(CONFIG, result._replace(signal=moved))

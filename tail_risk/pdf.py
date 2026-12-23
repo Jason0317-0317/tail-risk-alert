@@ -35,7 +35,7 @@ def _block(figure, top: float, height: float):
 
 def _table(figure, top: float, title: str, header, rows, widths) -> float:
     """畫一張只有橫線的表格，回傳表格底部位置（英吋）。"""
-    page, step = A4[1], 0.36
+    page, step = A4[1], 0.295
     figure.text(0.07, 1 - top / page, title, fontsize=14, fontweight="bold", va="center")
     lefts = [0.07 + 0.86 * sum(widths[:i]) for i in range(len(widths))]
     y = top + 0.45
@@ -98,8 +98,11 @@ def build(analysis, full_multiple: float) -> tuple[bytes, list[bytes]]:
         bottom = _table(
             page, 1.1, "對沖細節", ("項目", "數值"), report.summary_rows(signal), (0.22, 0.78)
         )
+        if rows := report.change_rows(signal):
+            title = f"持股異動（和 {signal.previous_as_of.date()} 相比）"
+            bottom = _table(page, bottom + 0.3, title, report.CHANGE_HEADERS, rows, (0.34, 0.20, 0.23, 0.23))
         bottom = _table(
-            page, bottom + 0.45, "對沖效果回測", report.HEADERS,
+            page, bottom + 0.3, "對沖效果回測", report.HEADERS,
             report.performance_rows(analysis.performance), (0.34, 0.20, 0.15, 0.15, 0.16),
         )
         y = bottom + 0.1

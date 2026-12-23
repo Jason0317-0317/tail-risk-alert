@@ -7,7 +7,7 @@ from typing import NamedTuple
 import pandas as pd
 
 from . import github_issue, mailer, pdf, report
-from .basket import basket_close, load_basket
+from .basket import basket_close, changes, latest_basket, load_basket
 from .config import Config, load_config
 from .data import download_prices
 from .features import build_panel
@@ -110,12 +110,20 @@ def main():
     args = parser.parse_args()
 
     config = load_config(args.config)
-    basket = load_basket(config.basket_file)
+    saved = load_basket(config.basket_file)
+    basket = latest_basket(config, saved)
     now = pd.Timestamp.now(tz="UTC").tz_localize(None)
     prices = download_prices(
         [*basket["ticker"], config.index_ticker, config.vix_ticker], config.history_start
     )
     analysis = analyse(config, basket, prices, now)
+    analysis = analysis._replace(
+        signal=replace(
+            analysis.signal,
+            changes=changes(saved, basket, config.rebalance_band),
+            previous_as_of=saved["as_of"].max(),
+        )
+    )
     signal, table, stats, period = analysis[:4]
     # 農曆年台股可能連休超過一週，超過兩週才視為資料異常
     if (now - signal.week).days > 14:
@@ -131,6 +139,9 @@ def main():
     if args.dry_run:
         print("dry-run：未寄信")
         return
+    # 存起來給下次比較異動，抓不到新資料時也能沿用
+    if basket is not saved:
+        basket.to_csv(config.basket_file, index=False, lineterminator="\n")
     if not report.should_send(signal, config.send_when):
         print("本週不需對沖，未寄信")
         return

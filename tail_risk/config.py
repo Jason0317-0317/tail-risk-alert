@@ -6,6 +6,7 @@ import yaml
 
 @dataclass(frozen=True)
 class Config:
+    holdings_url: str
     basket_file: str
     etfs: list[str]
     top_n: int

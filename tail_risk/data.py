@@ -29,3 +29,14 @@ def clean(frame: pd.DataFrame) -> pd.DataFrame:
     frame = frame[(frame > 0).all(axis=1)]
     frame.index = pd.DatetimeIndex(frame.index.date)
     return frame[~frame.index.duplicated(keep="last")].sort_index()
+
+
+def find_symbol(code: str) -> str:
+    """查出股票在 Yahoo 的代號：上市是 .TW，上櫃是 .TWO。"""
+    for suffix in (".TW", ".TWO"):
+        try:
+            if not yf.Ticker(code + suffix).history(period="1mo").empty:
+                return code + suffix
+        except Exception as error:  # 查不存在的代號時 yfinance 可能丟例外
+            print(f"{code}{suffix} 查詢失敗：{type(error).__name__}")
+    raise RuntimeError(f"找不到 {code} 的行情代號")
