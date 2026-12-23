@@ -209,11 +209,11 @@ def test_only_taiwan_listed_stocks_are_kept(monkeypatch, capsys):
 
     monkeypatch.setattr(listed, "FEWEST", 1)
     twse = '日期,證券代號,證券名稱\n"1151223","00400A","基金"\n"1151223","1111","甲"\n'
-    markets = listed.parse(twse, json.dumps([{"SecuritiesCompanyCode": "2222"}]))
+    markets = listed.parse(twse, json.dumps({"tables": [{"data": [["2222", "乙"], ["006201", "基金"]]}]}))
     assert markets == {"1111": "上市", "2222": "上櫃"}
     monkeypatch.setattr(listed, "FEWEST", 500)
     with pytest.raises(ValueError, match="不完整"):
-        listed.parse(twse, "[]")
+        listed.parse(twse, '{"tables": []}')
 
     monkeypatch.setattr(basket_module, "find_symbol", lambda code: f"{code}.TWO")
     monkeypatch.setattr(issuers, "read_all", lambda codes: {})
@@ -228,6 +228,22 @@ def test_only_taiwan_listed_stocks_are_kept(monkeypatch, capsys):
     basket, sources = latest_basket(config, saved_basket())
     assert basket["ticker"].tolist() != ["1111.TW"] and sources["foreign"].sum() > 0
     assert "已經排除" in report.origin_note(sources) and "的 1111 不在台灣上市櫃名單" in capsys.readouterr().out
+
+
+def test_official_list_survives_a_broken_connection(monkeypatch):
+    import gzip
+
+    answers = [TimeoutError("timed out"), gzip.compress("名單".encode())[:-6], gzip.compress("名單".encode())]
+
+    def fake(request, timeout):
+        answer = answers.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        return io.BytesIO(answer)
+
+    monkeypatch.setattr(listed.urllib.request, "urlopen", fake)
+    monkeypatch.setattr(listed.time, "sleep", lambda seconds: None)
+    assert listed._fetch("https://e.com") == "名單" and not answers
 
 
 def test_broken_issuer_page_is_skipped(monkeypatch, capsys):
