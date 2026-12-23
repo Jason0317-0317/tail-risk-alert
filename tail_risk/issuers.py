@@ -124,7 +124,7 @@ def _capital(site, fund_id):
 
 
 def _shared_format(answer):
-    """野村與安聯用同一種格式，欄位位置以標題為準。"""
+    """野村、安聯與玉山用同一種格式，欄位位置以標題為準。"""
     data = answer["Entries"]["Data"]
     for table in data["Table"]:
         names = [column["Name"] for column in table["Columns"]]
@@ -146,6 +146,26 @@ def _allianz(site, fund_id):
     return _shared_format(
         site.json(f"{api}/Fund/GetFundAssets", {"FundID": fund_id}, {"X-XSRF-TOKEN": token})
     )
+
+
+def _esun(site, fund_id):
+    return _shared_format(site.json("https://www.esunam.com/ETFAPI/GetFundAssets", {"FundID": fund_id}))
+
+
+def _sinopac(site, code):
+    page = site.text(f"https://sitc.sinopac.com/SinopacEtfs/Etfs/SinglePcf/{code}")
+    day = re.search(r"資料日期：\s*(20\d\d/\d\d/\d\d)", re.sub(r"<[^>]+>", "", html.unescape(page)))
+    return _day(day[1]), [(c, n, s, None, w) for c, n, s, w, *_ in _table_rows(page)]
+
+
+def _jpmorgan(site, isin):
+    query = urllib.parse.urlencode({"cusip": isin, "country": "tw", "role": "twetf", "language": "zh"})
+    data = site.json(f"https://am.jpmorgan.com/FundsMarketingHandler/product-data?{query}")
+    stocks = data["fundData"]["holdings"]["pcfEquityHoldings"]
+    return _day(stocks["effectiveDate"]), [
+        (i["securityTicker"], i["securityDescription"], i["shares"], i["marketValue"], i["marketValuePercent"])
+        for i in stocks["data"]
+    ]
 
 
 def _ctbc(site, code):
@@ -184,7 +204,8 @@ def _first(site, fund_id):
     return _day(stocks[0]["sdate"]), [(i["A"], i["B"], i["D"], None, i["C"]) for i in stocks]
 
 
-# ETF 代號：（投信, 讀取函式, 該網站使用的基金編號）。還沒有讀取函式的直接用籌碼小宇
+# ETF 代號：（投信, 讀取函式, 該網站使用的基金編號）。沒有讀取函式的直接用籌碼小宇：
+# 國泰與兆豐的官網拒絕程式讀取，施羅德的官網頁面沒有附持股
 SOURCES = {
     "00981A": ("統一", _uni, "49YTW"),
     "00403A": ("統一", _uni, "63YTW"),
@@ -208,10 +229,10 @@ SOURCES = {
     "00416A": ("台新", _taishin, "00416A"),
     "00408A": ("第一金", _first, "183"),
     "00400A": ("國泰", None, None),
-    "00401A": ("摩根", None, None),
+    "00401A": ("摩根", _jpmorgan, "TW00000401A1"),
     "00996A": ("兆豐", None, None),
-    "00410A": ("永豐", None, None),
-    "00413A": ("玉山", None, None),
+    "00410A": ("永豐", _sinopac, "00410A"),
+    "00413A": ("玉山", _esun, "54"),
     "00419A": ("施羅德", None, None),
 }
 

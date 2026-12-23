@@ -106,27 +106,38 @@ def build(analysis, full_multiple: float) -> tuple[bytes, list[bytes]]:
         charts.draw_performance(_block(page, 6.4, 4.6), 4.6, analysis.weekly, report.LABELS)
         images.append(_save(document, page))
 
+        simulated = analysis.simulated
         page = _page(week, 2)
+        if simulated is None or simulated.history is None:
+            _notes(page, 1.1, [report.NO_SIMULATION if simulated is None else report.NO_HISTORY])
+        else:
+            charts.draw_return(
+                _block(page, 0.75, 8.6), 8.6, simulated.history[report.SIMULATED],
+                report.portfolio_figures(simulated), report.portfolio_period(simulated),
+            )
+            _notes(page, 9.7, report.portfolio_notes(simulated))
+        images.append(_save(document, page))
+
+        page = _page(week, 3)
         charts.draw_portfolio(
             _block(page, 0.75, 10.3), 10.3, analysis.holdings, signal.basket_as_of, signal.quantile
         )
         images.append(_save(document, page))
 
-        simulated = analysis.simulated
-        page = _page(week, 3)
+        page = _page(week, 4)
         if simulated is None or simulated.history is None:
             _notes(page, 1.1, [report.NO_SIMULATION if simulated is None else report.NO_HISTORY])
         else:
             labels = {name: report.history_label(name) for name in simulated.history}
             charts.draw_history(_block(page, 0.75, 5.2), 5.2, simulated.history, report.history_title(simulated), labels)
             bottom = _table(
-                page, 6.6, "模擬績效比較", report.HISTORY_HEADERS, report.history_rows(simulated),
+                page, 6.6, "績效比較", report.HISTORY_HEADERS, report.history_rows(simulated),
                 (0.28, 0.17, 0.18, 0.17, 0.20), right=(1, 2, 3, 4),
             )
             _notes(page, bottom + 0.1, report.history_notes(simulated))
         images.append(_save(document, page))
 
-        page = _page(week, 4)
+        page = _page(week, 5)
         if simulated is None:
             _notes(page, 1.1, [report.NO_SIMULATION])
         else:
@@ -136,9 +147,9 @@ def build(analysis, full_multiple: float) -> tuple[bytes, list[bytes]]:
             _notes(page, 10.4, report.simulation_notes(simulated))
         images.append(_save(document, page))
 
-        page = _page(week, 5)
+        page = _page(week, 6)
         sources, bottom = analysis.sources, 1.4
-        widths, right = (0.22, 0.09, 0.20, 0.07, 0.13, 0.12, 0.17), (3, 4, 5, 6)
+        widths, right = (0.225, 0.075, 0.18, 0.12, 0.12, 0.11, 0.17), (3, 4, 5, 6)
         if rows := report.source_rows(sources):
             bottom = _table(page, 1.0, report.source_title(sources), report.SOURCE_HEADERS, rows, widths, 0.285, 10, right)
         else:
@@ -146,7 +157,7 @@ def build(analysis, full_multiple: float) -> tuple[bytes, list[bytes]]:
         _notes(page, bottom + 0.05, report.source_notes(signal, sources))
         images.append(_save(document, page))
 
-        page = _page(week, 6)
+        page = _page(week, 7)
         header = ("項目", *(report.MODELS[name] for name in signal.forecasts))
         bottom = _table(page, 1.1, "對沖細節", header, report.summary_rows(signal), (0.22, 0.39, 0.39))
         if rows := report.change_rows(signal):
@@ -155,7 +166,7 @@ def build(analysis, full_multiple: float) -> tuple[bytes, list[bytes]]:
         _notes(page, bottom + 0.1, report.notes(signal))
         images.append(_save(document, page))
 
-        page = _page(week, 7)
+        page = _page(week, 8)
         log = analysis.log
         bottom = 1.1
         if rows := report.tracking_rows(log):

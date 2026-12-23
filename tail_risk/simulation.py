@@ -144,6 +144,12 @@ def history_summary(table: pd.DataFrame) -> pd.DataFrame:
     )
 
 
+def period_returns(net: pd.Series, period: str) -> pd.Series:
+    """每日（D）或每週（W）報酬，第一期從起點 1 算起；索引是該期最後一個交易日。"""
+    last = net[~net.index.to_period(period).duplicated(keep="last")]
+    return last / last.shift(fill_value=1.0) - 1
+
+
 def status(log, newest: pd.DataFrame, prices, config, until: pd.Timestamp) -> Status:
     """用最近收盤價計算目前狀態。newest 是最新投信持股算出的組合，作為目標比例。"""
     days = trading_days(newest, prices)

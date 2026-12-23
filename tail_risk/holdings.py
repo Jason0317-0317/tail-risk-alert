@@ -10,7 +10,7 @@ from datetime import datetime
 
 import pandas as pd
 
-from . import issuers
+from . import issuers, listed
 from .issuers import Fund
 
 OFFICIAL, BACKUP = "投信官網", "籌碼小宇（備援）"
@@ -114,10 +114,31 @@ def combine(official: dict[str, Fund], backup: dict[str, Fund], etfs):
     return pd.concat(positions, ignore_index=True), table
 
 
+def domestic(positions: pd.DataFrame, sources: pd.DataFrame, markets: dict[str, str] | None):
+    """只留台灣上市櫃股票，並在來源表記下每檔 ETF 的上市、上櫃與排除檔數。
+
+    markets 是官方名單；抓不到時不排除任何股票，檔數留空，週報會註明沒有核對。
+    """
+    if markets is None:
+        return positions, sources.assign(twse=pd.NA, tpex=pd.NA, foreign=pd.NA)
+    market = positions["ticker"].map(markets)
+    for row in positions[market.isna()].itertuples():
+        print(f"{row.etf} 的 {row.ticker} 不在台灣上市櫃名單，已排除")
+
+    def count(rows) -> pd.Series:
+        return sources["etf"].map(positions[rows]["etf"].value_counts()).fillna(0).astype(int)
+
+    sources = sources.assign(
+        twse=count(market == "上市"), tpex=count(market == "上櫃"), foreign=count(market.isna())
+    )
+    return positions[market.notna()].reset_index(drop=True), sources
+
+
 def latest(url: str, etfs):
     try:
         backup = parse(fetch(url), etfs)
     except Exception as error:  # 備援網站的錯誤種類很多，抓不到時只用官網
         print(f"籌碼小宇讀取失敗：{type(error).__name__}: {error}")
         backup = {}
-    return combine(add_values(issuers.read_all(etfs)), backup, etfs)
+    positions, sources = combine(add_values(issuers.read_all(etfs)), backup, etfs)
+    return domestic(positions, sources, listed.load())

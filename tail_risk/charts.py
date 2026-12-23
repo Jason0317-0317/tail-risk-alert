@@ -9,6 +9,8 @@ import matplotlib.ticker
 import numpy as np
 import pandas as pd
 
+from .simulation import period_returns
+
 FONT = "Noto Sans CJK TC"
 INK, MUTED, GRID, AXIS = "#191919", "#666666", "#e7e7e7", "#c2c2c2"
 BLUE, ORANGE, GRAY = "#257de0", "#f47230", "#9c9c9c"
@@ -206,6 +208,60 @@ def draw_simulation(figure, height: float, holdings: pd.DataFrame, steps: list[s
                 color=MUTED if quiet else color, annotation_clip=False,
                 fontweight="bold" if header == "下次調整" and not quiet else "normal",
             )
+
+
+def draw_return(figure, height: float, net: pd.Series, figures: list[tuple[str, str]], period: str) -> None:
+    """只畫投資組合自己：上面是累計報酬率，下面是每日（滿 40 天後改成每週）報酬率。
+
+    net 是每日收盤淨值，起點為 1。橫軸用交易日的順序，兩張圖的日期上下對齊。
+    """
+    _title(figure, height, "30 檔投資組合的報酬率", period, 0.2)
+    for x, (name, value) in zip((0.04, 0.36, 0.58, 0.78), figures):
+        first = x == 0.04
+        figure.text(x, 1 - 1.05 / height, name, fontsize=11, color=MUTED, va="top")
+        figure.text(x, 1 - (1.3 if first else 1.42) / height, value, fontsize=34 if first else 22, fontweight="bold", va="top")
+
+    days = np.arange(len(net) + 1)  # 0 是買進的時候
+    total = np.r_[0.0, net.to_numpy() - 1]
+    weekly = len(net) > 40
+    moves = period_returns(net, "W" if weekly else "D")
+    ticks = np.arange(len(net), 0, -int(np.ceil(len(net) / 7)))[::-1]  # 等距，最後一天一定有
+    dates = [f"{net.index[i - 1]:%m/%d}" for i in ticks]
+
+    def panel(bottom, tall, title, values):
+        figure.text(0.04, 1 - (bottom - tall - 0.38) / height, title, fontsize=12, fontweight="bold", va="center")
+        ax = figure.add_axes((0.09, 1 - bottom / height, 0.80, tall / height))
+        ax.grid(axis="y")
+        ax.set_xlim(-0.3, len(net) + 0.5)
+        low, high = min(values.min(), 0), max(values.max(), 0)
+        room = max(high - low, 0.01) * 0.14
+        ax.set_ylim(low - room, high + room)
+        ax.axhline(0, color=MUTED, lw=1.2, zorder=1)
+        ax.spines["bottom"].set_visible(False)
+        ax.yaxis.set_major_locator(matplotlib.ticker.MaxNLocator(5, steps=[1, 2, 5, 10]))
+        ax.yaxis.set_major_formatter(matplotlib.ticker.FuncFormatter(lambda v, _: f"{100 * v:.3g}%"))
+        ax.set_xticks(ticks, dates)
+        return ax
+
+    ax = panel(5.35, 2.65, "累計報酬率", total)
+    ax.fill_between(days, total, 0, color=BLUE, alpha=0.12, lw=0)
+    ax.plot(days, total, color=BLUE, lw=2.5)
+    _end_dot(ax, days[-1], total[-1], BLUE)
+    ax.annotate(
+        f"{total[-1]:+.1%}", (days[-1], total[-1]), (10, 0), textcoords="offset points",
+        va="center", fontsize=12, fontweight="bold", annotation_clip=False,
+    )
+
+    ax = panel(8.3, 1.95, f"每{'週' if weekly else '日'}報酬率（紅漲綠跌）", moves)
+    x = net.index.get_indexer(moves.index) + 1
+    ax.bar(x, moves, width=3.2 if weekly else 0.62, color=np.where(moves >= 0, UP, DOWN))
+    # 天數少時每根都標；多了只標最好與最差
+    for i in range(len(x)) if len(x) <= 15 else {int(np.argmax(moves)), int(np.argmin(moves))}:
+        side = 1 if moves.iloc[i] >= 0 else -1
+        ax.annotate(
+            f"{moves.iloc[i]:+.1%}", (x[i], moves.iloc[i]), (0, 4 * side), textcoords="offset points",
+            ha="center", va="bottom" if side > 0 else "top", fontsize=9.5,
+        )
 
 
 def draw_history(figure, height: float, history: pd.DataFrame, title: str, labels: dict[str, str]) -> None:

@@ -5,7 +5,7 @@ import pandas as pd
 
 from .holdings import OFFICIAL
 from .issuers import SOURCES
-from .simulation import HOLD, SIMULATED, history_summary
+from .simulation import HOLD, SIMULATED, history_summary, period_returns
 
 LABELS = {
     "none": "不對沖",
@@ -140,7 +140,7 @@ def change_rows(signal: Signal, limit: int = 9) -> list[tuple[str, ...]]:
     return rows
 
 
-SOURCE_HEADERS = ("ETF", "資料日", "來源", "檔數", "持股市值", "占合計", "和籌碼小宇核對")
+SOURCE_HEADERS = ("ETF", "資料日", "來源", "上市／上櫃", "持股市值", "占合計", "和籌碼小宇核對")
 
 
 def source_title(sources: pd.DataFrame | None) -> str:
@@ -157,7 +157,9 @@ def source_rows(sources: pd.DataFrame | None) -> list[tuple[str, ...]]:
     rows = [
         (
             f"{row.etf} {SOURCES[row.etf][0] if row.etf in SOURCES else ''}・{row.kind}",
-            f"{row.day:%m/%d}", row.source, f"{row.count_}", f"{row.value:,.0f} 億",
+            f"{row.day:%m/%d}", row.source,
+            f"{row.count_}" if pd.isna(row.twse) else f"{row.twse}／{row.tpex}",
+            f"{row.value:,.0f} 億",
             f"{row.value / total:.1%}", row.check,
         )
         for row in sources.sort_values("value", ascending=False).rename(columns={"count": "count_"}).itertuples()
@@ -165,13 +167,24 @@ def source_rows(sources: pd.DataFrame | None) -> list[tuple[str, ...]]:
     return [*rows, ("合計", "", "", "", f"{total:,.0f} 億", "100%", "")]
 
 
+def origin_note(sources: pd.DataFrame) -> str:
+    """持股是不是都是台灣上市櫃股票。"""
+    if sources["foreign"].isna().any():
+        return "本週抓不到證交所或櫃買中心的名單，沒有核對持股是否都是台股。"
+    checked = "全部持股都和證交所、櫃買中心的官方名單逐檔核對過"
+    if excluded := sources["foreign"].sum():
+        return f"{checked}，其中 {excluded} 筆不是台灣上市櫃股票，已經排除。"
+    return f"{checked}，都是台灣上市或上櫃的股票，沒有海外標的。"
+
+
 def source_notes(signal: Signal, sources: pd.DataFrame | None) -> list[str]:
     if sources is None:
         return [f"本週抓不到完整的最新持股，沿用 {signal.basket_as_of.date()} 的組合。"]
     return [
+        origin_note(sources),
         "同一支股票在各檔 ETF 的市值加總後取前 30 大，按金額比例算出權重，就是模擬持股的目標比例。",
         "市值用官網公布的金額回推收盤價計算。籌碼小宇是第三方網站，用來核對與備援，"
-        f"也用來提供還沒接上官網的 {sum(reader is None for _, reader, _ in SOURCES.values())} 檔。",
+        f"也用來提供官網讀不到持股的{'、'.join(house for house, reader, _ in SOURCES.values() if reader is None)}。",
     ]
 
 
@@ -186,6 +199,32 @@ def next_step(row) -> str:
     if row.target == 0:
         return "賣出"
     return f"買進 {row.step:.1%}" if row.weight == 0 else f"{row.step:+.1%}"
+
+
+def portfolio_figures(status) -> list[tuple[str, str]]:
+    """投資組合自己的報酬率，每項是（名稱, 數字）。沒有每日走勢時只有累計報酬。"""
+    figures = [("累計報酬率", f"{status.value - 1:+.1%}")]
+    if status.history is not None:
+        net = status.history[[SIMULATED]]
+        row = history_summary(net).loc[SIMULATED]
+        figures += [
+            ("本週報酬率", f"{period_returns(net[SIMULATED], 'W').iloc[-1]:+.1%}"),
+            ("最大回檔", f"{row.drawdown:.1%}"),
+            ("最差單日", f"{row.worst_day:.1%}"),
+        ]
+    return figures
+
+
+def portfolio_period(status) -> str:
+    return f"{status.start.date()} 開盤買進，到 {status.day.date()} 收盤"
+
+
+def portfolio_notes(status) -> list[str]:
+    return [
+        "這一頁只有模擬持股的 30 檔本身，不含大盤、其他 ETF 或期貨對沖。和其他做法的比較在第 4 頁。",
+        "報酬率含股利，已扣手續費與交易稅，並依照每週調整後的實際比例計算。",
+        f"模擬從 {status.start.date()} 開始。不往前回推，因為用現在的名單去算過去，會變成事後挑選贏家。",
+    ]
 
 
 HISTORY_HEADERS = ("做法", "報酬", "最大回檔", "最差單日", "累計交易成本")
@@ -321,7 +360,7 @@ def render_holdings(sources, simulated) -> str:
     if simulated is None:
         return "\n".join([*lines, NO_SIMULATION]) + "\n"
     performance = [NO_HISTORY] if simulated.history is None else _lines(HISTORY_HEADERS, history_rows(simulated))
-    lines += ["模擬績效", *performance, "", "模擬持股"]
+    lines += [portfolio_headline(simulated), "", "績效比較", *performance, "", "模擬持股"]
     lines += [
         f"- {row.name_} {row.ticker}：目前 {row.weight:.1%}｜目標 {row.target:.1%}｜{next_step(row)}"
         for row in simulated.holdings.rename(columns={"name": "name_"}).itertuples()
@@ -340,28 +379,35 @@ def _headline(signal: Signal) -> str:
     return text
 
 
-PAGES = ("摘要", "投資組合", "模擬績效", "模擬持股", "投信資料", "細節", "模型比較")
+def portfolio_headline(status) -> str:
+    figures = "，".join(f"{name} {value}" for name, value in portfolio_figures(status)[:2])
+    return f"30 檔投資組合：{figures}（{portfolio_period(status)}）。"
 
 
-def render_markdown(signal: Signal, images: list[str], online: str | None, download: str) -> str:
+PAGES = ("摘要", "投資組合報酬率", "投資組合", "績效比較", "模擬持股", "投信資料", "細節", "模型比較")
+
+
+def render_markdown(signal: Signal, images: list[str], online: str | None, download: str, simulated=None) -> str:
     """GitHub Issue 的內文：PDF 連結在最上面，接著直接顯示週報每一頁。"""
     pages = "\n\n".join(f"![週報第 {i} 頁：{name}]({url})" for i, (name, url) in enumerate(zip(PAGES, images), 1))
     link = f"### [開啟 PDF 週報]({online})" if online else f"[下載 PDF 存檔]({download})"
-    return f"**{_headline(signal)}**\n\n{link}\n\n{pages}\n"
+    returns = "" if simulated is None else f"**{portfolio_headline(simulated)}**\n\n"
+    return f"**{_headline(signal)}**\n\n{returns}{link}\n\n{pages}\n"
 
 
-def render_html(signal: Signal, images: list[str]) -> str:
+def render_html(signal: Signal, images: list[str], simulated=None) -> str:
     """自有信箱寄出的內文，PDF 另外以附件夾帶。"""
     contracts = (
         ""
         if signal.contracts is None
         else "<p>約當放空：" + "、".join(f"{MODELS[m]} {n} 口" for m, n in signal.contracts.items()) + "。</p>"
     )
+    returns = "" if simulated is None else f"<p><b>{escape(portfolio_headline(simulated))}</b></p>"
     pages = "".join(
         f'<p><img src="{escape(url)}" alt="週報：{name}" width="720" style="max-width:100%;height:auto"></p>'
         for name, url in zip(PAGES, images)
     )
     return (
         '<div style="font-family:sans-serif;font-size:14px;line-height:1.5">'
-        f"<p><b>{escape(_headline(signal))}</b></p>{contracts}{pages}</div>"
+        f"<p><b>{escape(_headline(signal))}</b></p>{contracts}{returns}{pages}</div>"
     )

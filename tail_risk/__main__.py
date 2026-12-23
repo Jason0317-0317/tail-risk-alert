@@ -205,7 +205,7 @@ def main():
         folder = str(signal.week.date())
         download, *pages = github_issue.upload(files, folder).values()
         online = github_issue.publish_page(f"{folder}/{next(iter(files))}")
-        body = report.render_markdown(signal, pages, online, download)
+        body = report.render_markdown(signal, pages, online, download, simulated)
         url = github_issue.send(title, body)
         print(f"已建立 Issue，由 GitHub 寄出通知：{url}")
         return
@@ -223,7 +223,7 @@ def main():
     mailer.send(
         title,
         report.render_text(signal, table, stats, period, analysis.log),
-        report.render_html(signal, [f"cid:{name}" for name in files if name.endswith(".png")]),
+        report.render_html(signal, [f"cid:{name}" for name in files if name.endswith(".png")], simulated),
         files,
     )
     print("已寄出通知信")

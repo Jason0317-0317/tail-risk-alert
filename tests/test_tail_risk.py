@@ -11,7 +11,7 @@ from tail_risk import github_issue, mailer, model, report, tracking
 from tail_risk import __main__ as program
 from tail_risk.__main__ import analyse, build_files
 from tail_risk import basket as basket_module
-from tail_risk import holdings, issuers, pdf, simulation
+from tail_risk import holdings, issuers, listed, pdf, simulation
 from tail_risk.basket import changes, latest_basket, load_basket, select
 from tail_risk.config import load_config
 from tail_risk.data import clean, fill_index, fill_stock
@@ -20,6 +20,12 @@ from tail_risk.hedge import contracts, hedge_fraction, performance, simulate
 
 NOW = pd.Timestamp("2024-06-01 00:17")  # 週六
 CONFIG = load_config()
+
+
+@pytest.fixture(autouse=True)
+def no_official_list(monkeypatch):
+    """測試不連到證交所與櫃買中心，需要名單的測試自己給。"""
+    monkeypatch.setattr(listed, "load", lambda: None)
 
 
 @pytest.fixture(scope="module")
@@ -168,6 +174,11 @@ def test_issuer_formats(monkeypatch):
             {"stocNo": r[1], "stocName": r[2], "share": 1000.0, "weight": 9.5} for r in lines]}}),
         "00980A": json.dumps(shared),
         "00993A": json.dumps(shared),
+        "00413A": json.dumps(shared),
+        "00410A": "2026/12/24 預收 <b>資料日期：</b> 2026/12/22" + table.format("", ""),
+        "00401A": json.dumps({"fundData": {"holdings": {"pcfEquityHoldings": {"effectiveDate": "2026-12-22", "data": [
+            {"securityTicker": r[1], "securityDescription": r[2], "shares": 1000, "marketValue": 5000.0,
+             "marketValuePercent": 9.5} for r in lines]}}}}),
         "00407A": "2026/01/01 持股比重 (2026/12/22)" + table.format("", ""),
         "00405A": "公告 2026/12/31 資料日期：2026/12/22" + table.format("", "<td>5,000</td>"),
         "00987A": "2026/12/23 持股 2026/12/22" + table.format(" TT", ""),
@@ -191,6 +202,32 @@ def test_issuer_formats(monkeypatch):
         assert fund.day == date(2026, 12, 22), code
         assert fund.rows["ticker"].tolist() == [str(c) for c in range(1101, 1111)], code
         assert (fund.rows["shares"] == 1000).all() and (fund.rows["weight"] == 9.5).all(), code
+
+
+def test_only_taiwan_listed_stocks_are_kept(monkeypatch, capsys):
+    from dataclasses import replace
+
+    monkeypatch.setattr(listed, "FEWEST", 1)
+    twse = '日期,證券代號,證券名稱\n"1151223","00400A","基金"\n"1151223","1111","甲"\n'
+    markets = listed.parse(twse, json.dumps([{"SecuritiesCompanyCode": "2222"}]))
+    assert markets == {"1111": "上市", "2222": "上櫃"}
+    monkeypatch.setattr(listed, "FEWEST", 500)
+    with pytest.raises(ValueError, match="不完整"):
+        listed.parse(twse, "[]")
+
+    monkeypatch.setattr(basket_module, "find_symbol", lambda code: f"{code}.TWO")
+    monkeypatch.setattr(issuers, "read_all", lambda codes: {})
+    monkeypatch.setattr(holdings, "fetch", lambda url: site_data())
+    config = replace(CONFIG, etfs={"E1": "市值型", "E2": "市值型"}, top_n=1)
+    _, sources = latest_basket(config, saved_basket())
+    assert "沒有核對" in report.origin_note(sources)  # 抓不到名單時不排除，但要註明
+    everything = holdings.latest("", config.etfs)[0]["ticker"]
+    monkeypatch.setattr(listed, "load", lambda: dict.fromkeys(everything, "上市"))
+    assert "沒有海外標的" in report.origin_note(latest_basket(config, saved_basket())[1])
+    monkeypatch.setattr(listed, "load", lambda: dict.fromkeys(set(everything) - {"1111"}, "上櫃"))
+    basket, sources = latest_basket(config, saved_basket())
+    assert basket["ticker"].tolist() != ["1111.TW"] and sources["foreign"].sum() > 0
+    assert "已經排除" in report.origin_note(sources) and "的 1111 不在台灣上市櫃名單" in capsys.readouterr().out
 
 
 def test_broken_issuer_page_is_skipped(monkeypatch, capsys):
@@ -299,7 +336,7 @@ def test_current_model_still_runs_without_market_data(world, without_new, monkey
     signal = without_new.signal
     assert list(signal.forecasts) == ["current"] and "新模型" not in report.subject(signal)
     assert report.NO_NEW in report.render_text(signal, *without_new[1:4], without_new.log)
-    assert len(build_files(CONFIG, without_new)) == 8
+    assert len(build_files(CONFIG, without_new)) == 9
 
 
 def test_new_data_does_not_change_the_current_model(result, without_new):
@@ -523,7 +560,7 @@ def test_report_files_render_in_every_state(result):
     for case in (result, result._replace(signal=quiet, holdings=halted, risk_history=calm)):
         files = build_files(CONFIG, case)
         document, *pages = files.values()
-        assert list(files) == ["tail-risk-2024-05-31.pdf", *(f"page-{i}.png" for i in range(1, 8))]
+        assert list(files) == ["tail-risk-2024-05-31.pdf", *(f"page-{i}.png" for i in range(1, 9))]
         assert document.startswith(b"%PDF")
         assert all(page.startswith(b"\x89PNG") for page in pages)
 
@@ -612,7 +649,7 @@ def test_tracking_table_fits_and_reports_totals(result):
     shown = report.tracking_rows(log)
     assert len(shown) == 8 and shown[0][2:4] == ("無資料", "等待結果") and shown[1][3] == "-6.0% 大跌"
     assert "已結算 30 週，其中大跌 30 次" in report.tracking_summary(log, result.stats)
-    assert len(build_files(CONFIG, result._replace(log=log))) == 8
+    assert len(build_files(CONFIG, result._replace(log=log))) == 9
 
 
 # ---- 模擬持股 ----
@@ -711,12 +748,21 @@ def test_buy_and_hold_is_compared_with_weekly_adjustment(result):
     assert report.history_title(status) == "每週調整比單純持有多賺 23.8 個百分點"
     assert report.history_rows(status)[1] == ("30 檔單純持有", "-25.8%", "-25.8%", "-25.0%", "1.00%")
 
+    # 投資組合自己的報酬率：累計、本週、最大回檔、最差單日
+    assert report.portfolio_figures(status) == [
+        ("累計報酬率", "-2.0%"), ("本週報酬率", "-1.0%"), ("最大回檔", "-2.0%"), ("最差單日", "-1.0%"),
+    ]
+    assert simulation.period_returns(status.history["每週調整"], "W").tolist() == pytest.approx([-0.01, -0.01])
+    html = report.render_html(result.signal, ["cid:page-1.png"], status)
+    assert "30 檔投資組合：累計報酬率 -2.0%，本週報酬率 -1.0%" in html
+
     # 已賣出的 B 下市、抓不到行情時，只少了走勢圖
     del prices["B"]
     without = simulation.status(log, target, prices, config, end)
     assert without.history is None and without.value == pytest.approx(status.value)
     assert report.NO_HISTORY in report.render_holdings(None, without)
-    assert len(build_files(CONFIG, result._replace(simulated=without))) == 8
+    assert report.portfolio_figures(without) == [("累計報酬率", "-2.0%")]
+    assert len(build_files(CONFIG, result._replace(simulated=without))) == 9
 
 
 def test_missing_prices_postpone_the_simulation(monkeypatch, capsys):
@@ -738,15 +784,19 @@ def test_simulation_and_sources_appear_in_the_report(result):
     status = simulation.status(log, weights("2024-05-31", A=0.3, B=0.7), prices, CONFIG, day)
     sources = pd.DataFrame(
         [
-            (code, date(2024, 5, 31), holdings.OFFICIAL, 50, 100.0, "一致", kind) for code, kind in CONFIG.etfs.items()
+            (code, date(2024, 5, 31), holdings.OFFICIAL, 50, 100.0, "一致", 40, 10, 0, kind) for code, kind in CONFIG.etfs.items()
         ],
-        columns=["etf", "day", "source", "count", "value", "check", "kind"],
+        columns=["etf", "day", "source", "count", "value", "check", "twse", "tpex", "foreign", "kind"],
     )
     assert "27 檔主動 ETF（27 檔直接讀官網）" in report.source_title(sources)
     text = report.render_holdings(sources, status)
     assert "A A：目前 50.0%｜目標 30.0%｜-20.0%" in text and "C C：目前 10.0%｜目標 0.0%｜賣出" in text
+    long = pd.Series(np.linspace(1, 1.3, 300), index=pd.bdate_range("2024-01-01", periods=300))
+    pdf.charts.draw_return(pdf.plt.figure(), 8.6, long, report.portfolio_figures(status), "")  # 滿 40 天改畫每週
+    pdf.plt.close("all")
+    assert "50.0%" in text and "40／10" in text
     assert "萬" not in text and "股數" not in text  # 只用比例表示
-    assert len(build_files(CONFIG, result._replace(sources=sources, simulated=status))) == 8
+    assert len(build_files(CONFIG, result._replace(sources=sources, simulated=status))) == 9
 
 
 # ---- 行情 ----
