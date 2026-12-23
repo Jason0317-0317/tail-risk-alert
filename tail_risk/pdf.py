@@ -1,4 +1,4 @@
-"""把整份週報排成 A4 PDF：摘要、投資組合、細節、模型比較各一頁。"""
+"""把整份週報排成 A4 PDF，每個主題一頁，頁名見 report.PAGES。"""
 
 import io
 import re
@@ -34,16 +34,17 @@ def _block(figure, top: float, height: float):
     return figure.add_subfigure(grid[1, 1])
 
 
-def _table(figure, top: float, title: str, header, rows, widths) -> float:
-    """畫一張只有橫線的表格，回傳表格底部位置（英吋）。"""
-    page, step = A4[1], 0.295
+def _table(figure, top: float, title: str, header, rows, widths, step=0.295, size=10.5, right=()) -> float:
+    """畫一張只有橫線的表格，回傳表格底部位置（英吋）。right 是靠右對齊的欄位編號。"""
+    page = A4[1]
     figure.text(0.07, 1 - top / page, title, fontsize=14, fontweight="bold", va="center")
     lefts = [0.07 + 0.86 * sum(widths[:i]) for i in range(len(widths))]
     y = top + 0.45
     for line, row in enumerate([header, *rows]):
-        for x, text in zip(lefts, row):
+        for i, (x, text) in enumerate(zip(lefts, row)):
             figure.text(
-                x, 1 - y / page, text, fontsize=10.5, va="center",
+                x + 0.86 * widths[i] - 0.012 if i in right else x, 1 - y / page, text,
+                fontsize=size, va="center", ha="right" if i in right else "left",
                 color=charts.MUTED if line == 0 else charts.INK,
             )
         rule = 1 - (y + step / 2) / page
@@ -76,6 +77,15 @@ def _notes(page, y: float, notes: list[str]) -> float:
             y += 0.24
         y += 0.08
     return y
+
+
+def _figures(page, top: float, items) -> None:
+    """一排重點數字，items 是（名稱, 數字）。"""
+    for i, (label, value) in enumerate(items):
+        x = 0.07 + 0.86 * i / len(items)
+        color = charts.UP if value.startswith("+") else charts.DOWN if value.startswith("-") else charts.INK
+        page.text(x, 1 - top / A4[1], label, fontsize=10, color=charts.MUTED, va="center")
+        page.text(x, 1 - (top + 0.32) / A4[1], value, fontsize=16, fontweight="bold", color=color, va="center")
 
 
 def _save(document, page) -> bytes:
@@ -112,6 +122,32 @@ def build(analysis, full_multiple: float) -> tuple[bytes, list[bytes]]:
         images.append(_save(document, page))
 
         page = _page(week, 3)
+        if (simulated := analysis.simulated) is None:
+            _notes(page, 1.1, [report.NO_SIMULATION])
+        else:
+            _figures(page, 1.35, report.simulation_figures(simulated))
+            page.text(0.07, 1 - 0.9 / A4[1], report.simulation_title(simulated), fontsize=15, fontweight="bold", va="center")
+            bottom = _table(
+                page, 1.65, "", report.SIMULATION_HEADERS, report.simulation_rows(simulated),
+                (0.20, 0.08, 0.11, 0.10, 0.11, 0.10, 0.10, 0.10, 0.10), step=0.24, size=9.5, right=range(1, 9),
+            )
+            _notes(page, bottom + 0.08, report.simulation_notes(simulated, analysis.holdings))
+        images.append(_save(document, page))
+
+        page = _page(week, 4)
+        sources = analysis.sources
+        if rows := report.source_rows(sources):
+            bottom = _table(
+                page, 1.1, report.source_title(sources), report.SOURCE_HEADERS, rows,
+                (0.18, 0.10, 0.20, 0.09, 0.14, 0.11, 0.18), right=(3, 4, 5, 6),
+            )
+        else:
+            page.text(0.07, 1 - 1.1 / A4[1], report.source_title(sources), fontsize=14, fontweight="bold", va="center")
+            bottom = 1.4
+        _notes(page, bottom + 0.1, report.source_notes(signal, sources))
+        images.append(_save(document, page))
+
+        page = _page(week, 5)
         header = ("項目", *(report.MODELS[name] for name in signal.forecasts))
         bottom = _table(page, 1.1, "對沖細節", header, report.summary_rows(signal), (0.22, 0.39, 0.39))
         if rows := report.change_rows(signal):
@@ -120,7 +156,7 @@ def build(analysis, full_multiple: float) -> tuple[bytes, list[bytes]]:
         _notes(page, bottom + 0.1, report.notes(signal))
         images.append(_save(document, page))
 
-        page = _page(week, 4)
+        page = _page(week, 6)
         log = analysis.log
         bottom = 1.1
         if rows := report.tracking_rows(log):

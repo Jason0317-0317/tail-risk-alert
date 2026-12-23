@@ -1,12 +1,20 @@
 # ---- 選股（依簡報：14 檔市值型主動 ETF 持股彙整、取前 30 大、金額加權）----
 # 每次執行都自動抓最新持股重算，結果存回 basket.csv
+# 股數以各投信官網為準（網址在 tail_risk/issuers.py），這個網站用來核對與備援
 holdings_url: https://xiaoyu-etf.pages.dev/data.js
 basket_file: basket.csv
 tracking_file: tracking.csv # 每週預測與實際結果，由程式自動記錄
+simulation_file: simulation.csv # 模擬持股的交易紀錄，由程式自動記錄
 etfs: [00981A, 00403A, 00991A, 00982A, 00985A, 00407A, 00405A, 00980A, 00415A, 00993A, 00995A, 00404A, 00994A, 00987A]
 top_n: 30
 rebalance_band: 0.01        # 權重變動超過 1 個百分點才列為需要調整
 basket_max_age_days: 7      # 持股資料超過這個天數，週報會標示資料過舊
+
+# ---- 模擬持股（依簡報：整數股、每月第一個交易日調整）----
+simulated_capital: 1000000  # 虛擬資金，不是真實部位
+trade_fee: 0.001425         # 手續費，買賣都收
+trade_tax: 0.003            # 證交稅，賣出才收
+benchmarks: {"0050": 0050.TW, "00981A": 00981A.TW}
 
 # ---- 行情 ----
 index_ticker: ^TWII         # 對沖標的（台指期追蹤的加權指數）

@@ -6,7 +6,7 @@ from typing import NamedTuple
 
 import pandas as pd
 
-from . import github_issue, mailer, pdf, report, tracking
+from . import github_issue, mailer, pdf, report, simulation, tracking
 from .basket import basket_close, changes, latest_basket, load_basket
 from .config import Config, load_config
 from .data import download_prices
@@ -25,6 +25,8 @@ class Analysis(NamedTuple):
     risk_history: pd.DataFrame  # 每個模型一欄，機率是平常的幾倍
     weekly: pd.DataFrame  # 每週報酬：none、current、new 等
     log: pd.DataFrame  # tracking.py 的實際追蹤紀錄
+    sources: pd.DataFrame | None = None  # 各 ETF 的持股來源；沿用上次組合時為 None
+    simulated: simulation.Status | None = None  # 模擬持股；缺行情時為 None
 
 
 def weekly_holdings(basket, closes, panel, week) -> pd.DataFrame:
@@ -49,6 +51,23 @@ def load_market(config: Config, prices, now: pd.Timestamp) -> pd.DataFrame | Non
     except (RuntimeError, ValueError) as error:
         print(f"新模型本週沒有預測：{error}")
         return None
+
+
+def update_simulation(config: Config, saved, basket, prices, now: pd.Timestamp):
+    """回傳 (交易紀錄, 目前狀態)。缺行情時狀態為 None，交易留到下次執行再補。"""
+    trades = simulation.load(config.simulation_file)
+    needed = {*simulation.held_tickers(trades), *saved["ticker"], *config.benchmarks.values()}
+    try:
+        prices = prices | download_prices(sorted(needed - set(prices)), config.history_start, attempts=2)
+    except RuntimeError as error:
+        print(f"模擬持股本週沒有更新：{error}")
+        return trades, None
+    until = (now - pd.Timedelta(hours=6)).normalize()  # 台股 13:30 收盤，之後才有當天的收盤價
+    # 用上次存下的組合調整，它在交易日之前就已公布
+    trades = simulation.update(trades, saved, prices, config, until)
+    if trades.empty:
+        return trades, None
+    return trades, simulation.status(trades, basket, prices, config, until)
 
 
 def build_files(config: Config, analysis: Analysis) -> dict[str, bytes]:
@@ -133,7 +152,7 @@ def main():
 
     config = load_config(args.config)
     saved = load_basket(config.basket_file)
-    basket = latest_basket(config, saved)
+    basket, sources = latest_basket(config, saved)
     now = pd.Timestamp.now(tz="UTC").tz_localize(None)
     prices = download_prices(
         [*basket["ticker"], config.index_ticker, config.vix_ticker], config.history_start
@@ -145,12 +164,15 @@ def main():
     except RuntimeError as error:  # 剔除的個股抓不到時，只是晚點才能結算
         print(error)
     analysis = analyse(config, basket, prices, now, load_market(config, prices, now), log)
+    trades, simulated = update_simulation(config, saved, basket, prices, now)
     analysis = analysis._replace(
+        sources=sources,
+        simulated=simulated,
         signal=replace(
             analysis.signal,
             changes=changes(saved, basket, config.rebalance_band),
             previous_as_of=saved["as_of"].max(),
-        )
+        ),
     )
     signal, table, stats, period = analysis[:4]
     # 農曆年台股可能連休超過一週，超過兩週才視為資料異常
@@ -158,7 +180,8 @@ def main():
         raise RuntimeError(f"行情過舊，最新只到 {signal.week.date()}")
 
     title = report.subject(signal)
-    print(f"# {title}\n\n{report.render_text(signal, table, stats, period, analysis.log)}")
+    text = report.render_text(signal, table, stats, period, analysis.log)
+    print(f"# {title}\n\n{text}\n{report.render_holdings(sources, simulated)}")
     files = build_files(config, analysis)
     if args.save:
         args.save.mkdir(parents=True, exist_ok=True)
@@ -171,6 +194,7 @@ def main():
     if basket is not saved:
         basket.to_csv(config.basket_file, index=False, lineterminator="\n")
     tracking.save(analysis.log, config.tracking_file)
+    simulation.save(trades, config.simulation_file)
     if not report.should_send(signal, config.send_when):
         print("本週不需對沖，未寄信")
         return

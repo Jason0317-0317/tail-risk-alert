@@ -32,19 +32,23 @@ def select(positions: pd.DataFrame, top_n: int, as_of: date) -> pd.DataFrame:
     return top[COLUMNS]
 
 
-def latest_basket(config, saved: pd.DataFrame) -> pd.DataFrame:
-    """抓最新持股重算組合。抓不到或資料異常時沿用上次的組合，週報會標示資料日。"""
+def latest_basket(config, saved: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame | None]:
+    """抓最新持股重算組合，回傳 (組合, 各 ETF 的資料來源)。
+
+    抓不到或資料異常時沿用上次的組合，來源為 None，週報會標示資料日。
+    """
     try:
-        positions, as_of = holdings.parse(holdings.fetch(config.holdings_url), config.etfs)
+        positions, sources = holdings.latest(config.holdings_url, config.etfs)
+        as_of = sources["day"].min()
         basket = select(positions, config.top_n, as_of)
         if as_of < saved["as_of"].max().date():
             raise ValueError(f"網站的資料日 {as_of} 比上次還舊")
         symbols = {symbol.split(".")[0]: symbol for symbol in saved["ticker"]}
         basket["ticker"] = [symbols.get(t) or find_symbol(t) for t in basket["ticker"]]
-        return basket
+        return basket, sources
     except Exception as error:  # 網站改版或斷線的錯誤種類很多，都不該讓週報停擺
         print(f"抓取最新持股失敗，沿用上次的組合：{type(error).__name__}: {error}")
-        return saved
+        return saved, None
 
 
 def changes(old: pd.DataFrame, new: pd.DataFrame, band: float) -> pd.DataFrame:
@@ -75,9 +79,10 @@ def changes(old: pd.DataFrame, new: pd.DataFrame, band: float) -> pd.DataFrame:
 def basket_close(closes, basket: pd.DataFrame, trading_days, min_stocks: int = 10) -> pd.Series:
     """以固定權重合成組合淨值；尚未上市的個股先排除，權重按比例分給其他股票。"""
     weights = basket.set_index("ticker")["weight"]
-    returns = pd.DataFrame({t: closes[t].pct_change() for t in weights.index})
+    # 先留下交易日再算漲跌：大盤行情偶爾漏掉一天，那天的漲跌要併進下一天，不能消失
+    traded = {t: closes[t][closes[t].index.isin(trading_days)] for t in weights.index}
+    returns = pd.DataFrame({t: close.pct_change() for t, close in traded.items()})
     returns = returns.where(returns.notna().cumsum() > 60)  # 略過上市初期沒有漲跌幅限制的階段
-    returns = returns[returns.index.isin(trading_days)]
     available = returns.notna()
     daily = (returns.fillna(0) * weights).sum(axis=1) / (available * weights).sum(axis=1)
     daily = daily[available.sum(axis=1) >= min(min_stocks, len(weights))]

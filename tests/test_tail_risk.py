@@ -11,9 +11,10 @@ from tail_risk import github_issue, mailer, model, report, tracking
 from tail_risk import __main__ as program
 from tail_risk.__main__ import analyse, build_files
 from tail_risk import basket as basket_module
-from tail_risk import holdings, pdf
+from tail_risk import holdings, issuers, pdf, simulation
 from tail_risk.basket import basket_close, changes, latest_basket, load_basket, select
 from tail_risk.config import load_config
+from tail_risk.data import clean
 from tail_risk.features import FEATURES, MARKET_TICKERS, market_features, weekly_frame
 from tail_risk.hedge import contracts, hedge_fraction, performance, simulate, weekly_beta
 
@@ -74,7 +75,7 @@ def without_new(market):
 def site_data(**overrides):
     """仿照資料來源網站的格式。"""
     def fund(code, day, holdings):
-        items = [{"code": c, "name": n, "value": v, "clear": v == 0} for c, n, v in holdings]
+        items = [{"code": c, "name": n, "value": v, "lots": v * 10, "clear": v == 0} for c, n, v in holdings]
         return {"code": code, "date": day, "scale": 110, "holdings": items}
 
     funds = {
@@ -85,23 +86,104 @@ def site_data(**overrides):
     return "window.DATA = " + json.dumps({"etfs": list(funds.values())}) + ";\nwindow.OTHER = 1;"
 
 
+def official(day, *rows):
+    """仿照 issuers.read 的結果。rows 是（代號, 名稱, 股數, 金額, 權重）。"""
+    return issuers.Fund(day, pd.DataFrame(rows, columns=["ticker", "name", "shares", "amount", "weight"]))
+
+
 def test_selection_follows_the_presentation_formula():
-    positions, as_of = holdings.parse(site_data(), ["E1", "E2"])
-    assert as_of == date(2026, 12, 21)  # 以最舊的一檔為準
-    chosen = select(positions, 2, as_of)
+    positions, sources = holdings.combine({}, holdings.parse(site_data(), ["E1", "E2"]), ["E1", "E2"])
+    assert sources["day"].min() == date(2026, 12, 21)
+    chosen = select(positions, 2, date(2026, 12, 21))
     assert chosen["ticker"].tolist() == ["1111", "2222"]  # 不計入名單外的 X
     assert chosen["name"].tolist() == ["甲", "乙"]
     assert chosen["weight"].tolist() == pytest.approx([100 / 150, 50 / 150], abs=1e-6)
     assert chosen["etf_count"].tolist() == [2, 1]  # 已出清的不算
 
 
-def test_incomplete_or_odd_holdings_are_rejected():
+def test_incomplete_or_odd_holdings_are_rejected(capsys):
     with pytest.raises(ValueError, match="E9"):
-        holdings.parse(site_data(), ["E1", "E9"])
+        holdings.combine({}, holdings.parse(site_data(), ["E1", "E9"]), ["E1", "E9"])
     broken = {"code": "E2", "date": "20261222", "scale": 110,
-              "holdings": [{"code": "1111", "name": "甲", "value": 0.4}]}
-    with pytest.raises(ValueError, match="不合理"):
-        holdings.parse(site_data(E2=broken), ["E1", "E2"])
+              "holdings": [{"code": "1111", "name": "甲", "value": 0.4, "lots": 1, "clear": False}]}
+    assert list(holdings.parse(site_data(E2=broken), ["E1", "E2"])) == ["E1"]
+    assert "不合理" in capsys.readouterr().out
+
+
+def test_official_shares_come_first_and_are_checked(capsys):
+    day = date(2026, 12, 22)
+    backup = holdings.parse(site_data(E2=json.loads(site_data()[14:].split(";")[0])["etfs"][0] | {"code": "E2"}), ["E1", "E2"])
+    # 甲每股 10,000 元；乙沒有公布金額，用權重回推
+    full = official(day, ("1111", "甲公司", 600_000, 6e9, 54.0), ("2222", "乙公司", 500_000, None, 45.0))
+    partial = official(day, ("1111", "甲公司", 600_000, 6e9, 54.0))
+    funds = holdings.add_values({"E1": full, "E2": partial})
+    assert funds["E1"].rows["value"].tolist() == pytest.approx([60, 50])
+    positions, sources = holdings.combine(funds, backup, ["E1", "E2"])
+    assert sources["source"].tolist() == [holdings.OFFICIAL, holdings.BACKUP]  # 不完整的改用備援
+    assert sources["check"].tolist() == ["一致", "—"]
+    assert set(positions["name"]) == {"甲", "乙"}  # 統一用簡稱
+    assert "E2 的官網資料不完整" in capsys.readouterr().out
+
+    moved = full._replace(rows=full.rows.assign(shares=[600_999, 510_000]))
+    assert holdings.compare(moved, backup["E1"]) == "1 檔不同"
+    assert holdings.compare(full._replace(day=date(2026, 12, 23)), backup["E1"]) == "資料日不同"
+    alone, sources = holdings.combine(funds, {}, ["E1", "E2"])  # 備援網站停擺時只用官網
+    assert sources["check"].tolist() == ["無法核對"] * 2 and len(alone) == 3
+
+
+def test_every_etf_has_an_official_source():
+    assert set(CONFIG.etfs) == set(issuers.SOURCES)
+
+
+def test_issuer_formats(monkeypatch):
+    """各家官網的格式各取一小段，確認日期、股數與權重讀得對。"""
+    table = "".join(
+        f"<tr><td>{c}{{0}}</td><td>股&amp;{c}</td><td>1,000</td>{{1}}<td>9.5%</td></tr>" for c in range(1101, 1111)
+    )
+    lines = [[str(i), str(1100 + i), f"股{i}", "1,000", "9.5%"] for i in range(1, 11)]
+    names = ["序號", "股票代號", "股票名稱", "股數", "權重(%)"]
+    shared = {"Entries": {"Data": {"FundAsset": {"NavDate": "2026/12/22"}, "Table": [
+        {"Columns": [{"Name": None}], "Rows": [["股票"]]},
+        {"Columns": [{"Name": n} for n in names], "Rows": lines},
+    ]}}, "token": "t"}
+    items = [{"DetailCode": r[1], "DetailName": r[2], "Share": 1000.0, "Amount": 5000.0, "NavRate": 9.5,
+              "TranDate": "2026-12-22T00:00:00"} for r in lines]
+    answers = {
+        "00981A": 'x"AssetCode":"ST","AssetName":"股票","Details":' + json.dumps(items) + "}",
+        "00982A": json.dumps({"data": {"pcf": {"date1": "2026-12-23", "date2": "2026-12-22"}, "stocks": [
+            {"stocNo": r[1], "stocName": r[2], "share": 1000.0, "weight": 9.5} for r in lines]}}),
+        "00980A": json.dumps(shared),
+        "00993A": json.dumps(shared),
+        "00407A": "2026/01/01 持股比重 (2026/12/22)" + table.format("", ""),
+        "00405A": "公告 2026/12/31 資料日期：2026/12/22" + table.format("", "<td>5,000</td>"),
+        "00987A": "2026/12/23 持股 2026/12/22" + table.format(" TT", ""),
+        "00404A": json.dumps({"domesticHoldings": [{"asOfDate": "12/22/2026", "holdingCategory": "holdings-section-equity",
+            "holdings": [{"holdingCode": r[1], "holding": r[2], "holdingShares": 1000.0, "holdingValue": 5000.0,
+                          "holdingPerc": "9.5000"} for r in lines]}]}),
+        "00994A": json.dumps({"d": json.dumps([
+            {"sdate": "2026-12-22", "group": "1", "A": r[1], "B": r[2], "C": "9.5", "D": "1,000"} for r in lines])}),
+        "00995A": json.dumps({"Data": {"token": "t", "Funds": [{"ETF_ID": "00995A", "FID": "E1", "NAV_DT": "2026/12/22"}],
+            "FundAssets": [{"資料日期": "2026/12/22"}], "FundAssetsDetail": [{"Code": "STOCK", "Data": [
+                {"code_": r[1], "name_": r[2], "qty_": "1,000.00", "amount_": "5,000.00", "weights_": "9.5"} for r in lines]}]}}),
+    }
+    excel = io.BytesIO()
+    rows = [["日期: 2026/12/22", *[None] * 4], *[[*r[1:4], "5,000", "9.5%"] for r in lines], ["WTX2", "期貨", "1", "5", "2%"]]
+    pd.DataFrame(rows).to_excel(excel, header=False, index=False)
+    answers["00991A"] = excel.getvalue()
+    for code, answer in answers.items():
+        content = answer if isinstance(answer, bytes) else answer.encode()
+        monkeypatch.setattr(issuers.Site, "read", lambda self, *args, **kwargs: content)
+        fund = issuers.read(code)
+        assert fund.day == date(2026, 12, 22), code
+        assert fund.rows["ticker"].tolist() == [str(c) for c in range(1101, 1111)], code
+        assert (fund.rows["shares"] == 1000).all() and (fund.rows["weight"] == 9.5).all(), code
+
+
+def test_broken_issuer_page_is_skipped(monkeypatch, capsys):
+    monkeypatch.setattr(issuers.Site, "read", lambda self, *args, **kwargs: "<html>維護中</html>".encode())
+    monkeypatch.setattr(issuers.time, "sleep", lambda seconds: None)
+    assert issuers.read_all(["00405A", "00987A"]) == {}
+    assert capsys.readouterr().out.count("投信官網讀取失敗") == 4
 
 
 def saved_basket(as_of="2026-12-07"):
@@ -116,14 +198,16 @@ def test_latest_basket_uses_new_holdings_or_keeps_the_saved_one(monkeypatch):
 
     config = replace(CONFIG, etfs=["E1", "E2"], top_n=2)
     monkeypatch.setattr(basket_module, "find_symbol", lambda code: f"{code}.TWO")
+    monkeypatch.setattr(issuers, "read_all", lambda codes: {})
     monkeypatch.setattr(holdings, "fetch", lambda url: site_data())
-    assert latest_basket(config, saved_basket())["ticker"].tolist() == ["1111.TW", "2222.TWO"]
+    basket, sources = latest_basket(config, saved_basket())
+    assert len(sources) == 2 and basket["ticker"].tolist() == ["1111.TW", "2222.TWO"]
 
     newer = saved_basket("2026-12-31")
-    assert latest_basket(config, newer) is newer  # 網站倒退回舊資料
+    assert latest_basket(config, newer) == (newer, None)  # 網站倒退回舊資料
     monkeypatch.setattr(holdings, "fetch", lambda url: "<html>維護中</html>")
     old = saved_basket()
-    assert latest_basket(config, old) is old
+    assert latest_basket(config, old) == (old, None)
 
 
 def test_changes_list_only_what_needs_action():
@@ -150,6 +234,15 @@ def test_unlisted_stock_weight_is_redistributed():
     basket = pd.DataFrame({"ticker": ["A", "B"], "weight": [0.5, 0.5]})
     value = basket_close({"A": a, "B": late}, basket, days, min_stocks=1)
     assert value.pct_change().dropna().to_numpy() == pytest.approx(0.01)
+
+
+def test_a_day_missing_from_the_index_does_not_lose_that_days_return():
+    days = pd.bdate_range("2020-01-01", periods=200)
+    close = pd.Series(1.01 ** np.arange(200), index=days)
+    basket = pd.DataFrame({"ticker": ["A"], "weight": [1.0]})
+    full = basket_close({"A": close}, basket, days, min_stocks=1)
+    gap = basket_close({"A": close}, basket, days.delete(150), min_stocks=1)
+    assert gap.iloc[-1] / gap.iloc[50] == pytest.approx(full.iloc[-1] / full[gap.index[50]])
 
 
 # ---- 沒有偷看未來 ----
@@ -210,7 +303,7 @@ def test_current_model_still_runs_without_market_data(world, without_new, monkey
     signal = without_new.signal
     assert list(signal.forecasts) == ["current"] and "新模型" not in report.subject(signal)
     assert report.NO_NEW in report.render_text(signal, *without_new[1:4], without_new.log)
-    assert len(build_files(CONFIG, without_new)) == 5
+    assert len(build_files(CONFIG, without_new)) == 7
 
 
 def test_new_data_does_not_change_the_current_model(result, without_new):
@@ -431,7 +524,7 @@ def test_report_files_render_in_every_state(result):
     for case in (result, result._replace(signal=quiet, holdings=halted, risk_history=calm)):
         files = build_files(CONFIG, case)
         document, *pages = files.values()
-        assert list(files) == ["tail-risk-2024-05-31.pdf", *(f"page-{i}.png" for i in (1, 2, 3, 4))]
+        assert list(files) == ["tail-risk-2024-05-31.pdf", *(f"page-{i}.png" for i in range(1, 7))]
         assert document.startswith(b"%PDF")
         assert all(page.startswith(b"\x89PNG") for page in pages)
 
@@ -526,4 +619,118 @@ def test_tracking_table_fits_and_reports_totals(result):
     shown = report.tracking_rows(log)
     assert len(shown) == 8 and shown[0][2:4] == ("無資料", "等待結果") and shown[1][3] == "-6.0% 大跌"
     assert "已結算 30 週，其中大跌 30 次" in report.tracking_summary(log, result.stats)
-    assert len(build_files(CONFIG, result._replace(log=log))) == 5
+    assert len(build_files(CONFIG, result._replace(log=log))) == 7
+
+
+# ---- 模擬持股 ----
+
+def simulated_prices(**changes):
+    """A 每股 100 元、B 每股 300 元，價格不動，除非 changes 另外指定。"""
+    days = pd.bdate_range("2024-05-20", "2024-07-31")
+    def frame(price):
+        return pd.DataFrame({"Open": price, "Close": price, "RawOpen": price, "RawClose": price,
+                             "Dividends": 0.0, "Splits": 0.0, "Volume": 1000}, index=days)
+
+    prices = {"A": frame(100.0), "B": frame(300.0), "C": frame(50.0), CONFIG.index_ticker: frame(1.0)}
+    prices |= {ticker: frame(10.0) for ticker in CONFIG.benchmarks.values()}
+    for ticker, edit in changes.items():
+        edit(prices[ticker])
+    return prices
+
+
+def weights(as_of, **weight):
+    return pd.DataFrame({"ticker": list(weight), "name": list(weight), "weight": list(weight.values()),
+                         "etf_count": 1, "as_of": pd.Timestamp(as_of)})
+
+
+def test_simulation_buys_whole_shares_after_the_data_is_known():
+    from dataclasses import replace
+
+    config = replace(CONFIG, simulated_capital=10_000, trade_fee=0.01, trade_tax=0.02)
+    prices = simulated_prices()
+    first = weights("2024-05-24", A=0.55, B=0.45)
+    index = prices[CONFIG.index_ticker]
+    prices[CONFIG.index_ticker] = index.drop(pd.Timestamp("2024-05-27"))  # 大盤漏一天不影響交易日
+    trades = simulation.update(simulation.empty(), first, prices, config, pd.Timestamp("2024-05-31"))
+    assert trades["date"].unique().tolist() == [pd.Timestamp("2024-05-27")]  # 公布後的下一個交易日
+    # 5500÷100＝55、4500÷300＝15，加上手續費後現金不夠，所以各少買一點
+    assert trades.set_index("ticker")["shares"].to_dict() == {"A": 54, "B": 14}
+    now = simulation.status(trades, first, prices, config, pd.Timestamp("2024-05-31"))
+    assert now.cash >= 0 and now.total == pytest.approx(10_000 - trades["cost"].sum())
+    # 同一個月不再調整；下個月第一個交易日賣掉剔除的 B、買進 C，A 只偏離一點就不動
+    second = weights("2024-05-31", A=0.545, C=0.455)
+    for ticker in "ABC":  # 6/3 颱風停市，順延到 6/4
+        prices[ticker].loc["2024-06-03", "Volume"] = 0
+    same = simulation.update(trades, second, prices, config, pd.Timestamp("2024-05-31"))
+    assert len(same) == 2
+    later = simulation.update(trades, second, prices, config, pd.Timestamp("2024-06-08"))
+    assert later.iloc[:2].equals(trades)  # 舊紀錄不改寫
+    added = later.iloc[2:].set_index("ticker")["shares"]
+    assert (later["date"].iloc[2:] == pd.Timestamp("2024-06-04")).all()
+    assert added["B"] == -trades.set_index("ticker")["shares"]["B"] and added["C"] > 0 and "A" not in added
+    done = simulation.status(later, second, prices, config, pd.Timestamp("2024-06-08"))
+    assert done.cash >= 0 and done.holdings["ticker"].tolist() == ["A", "C"]
+    assert done.total == pytest.approx(10_000 - later["cost"].sum())
+
+
+def test_simulation_counts_dividends_and_splits(tmp_path):
+    from dataclasses import replace
+
+    def pay(frame):
+        frame.loc["2024-06-05", "Dividends"] = 2.0
+
+    def split(frame):  # 6/10 一股拆兩股，Yahoo 會把之前的價格也改成一半
+        frame.loc["2024-06-10", "Splits"] = 2.0
+        frame[["Open", "Close", "RawOpen", "RawClose"]] /= 2
+
+    trades = pd.DataFrame([("2024-05-27", "A", "甲", 10.0, 100.0, 0.0)], columns=simulation.COLUMNS)
+    trades["date"] = pd.to_datetime(trades["date"])
+    config, target, day = replace(CONFIG, simulated_capital=1_000), weights("2024-05-24", A=1.0), pd.Timestamp("2024-06-21")
+    now = simulation.status(trades, target, simulated_prices(A=pay), config, day)
+    assert now.cash == pytest.approx(20) and now.total == pytest.approx(1_020)
+    now = simulation.status(trades, target, simulated_prices(A=split), config, day)
+    held = now.holdings.iloc[0]
+    assert (held["shares"], held["cost"], held["price"]) == (20, 50, 50) and now.total == pytest.approx(1_000)
+    simulation.save(trades, tmp_path / "s.csv")
+    pd.testing.assert_frame_equal(simulation.load(tmp_path / "s.csv"), trades, check_dtype=False)
+    assert simulation.load(tmp_path / "none.csv").empty
+
+
+def test_missing_prices_postpone_the_simulation(monkeypatch, capsys):
+    def broken(*args, **kwargs):
+        raise RuntimeError("無法取得行情：0050.TW")
+
+    monkeypatch.setattr(program, "download_prices", broken)
+    saved = weights("2024-05-24", A=1.0)
+    trades, status = program.update_simulation(CONFIG, saved, saved, {}, NOW)
+    assert status is None and trades.equals(simulation.load(CONFIG.simulation_file))
+    assert "模擬持股本週沒有更新" in capsys.readouterr().out
+    assert report.NO_SIMULATION in report.render_holdings(None, None)
+
+
+def test_simulation_and_sources_appear_in_the_report(result):
+    basket = weights("2024-05-24", A=0.5, B=0.4, C=0.1)
+    prices = simulated_prices()
+    trades = simulation.update(simulation.empty(), basket, prices, CONFIG, pd.Timestamp("2024-05-31"))
+    latest = weights("2024-05-31", A=0.3, B=0.7)
+    status = simulation.status(trades, latest, prices, CONFIG, pd.Timestamp("2024-05-31"))
+    steps = {row[0]: row[-1] for row in report.simulation_rows(status)}
+    held = status.holdings.set_index("ticker")["shares"]
+    assert steps["C C"] == f"-{held['C']:,.0f} 股" and steps["A A"].startswith("-") and steps["B B"].startswith("+")
+    assert "投入 100 萬元" in report.simulation_title(status)
+    assert any("D 5.0%" in note for note in report.simulation_notes(status, weights("2024-05-31", A=0.95, D=0.05)))
+    sources = pd.DataFrame(
+        [(code, date(2024, 5, 31), holdings.OFFICIAL, 50, 100.0, "一致") for code in CONFIG.etfs],
+        columns=["etf", "day", "source", "count", "value", "check"],
+    )
+    assert "14 檔全部取自官網" in report.source_title(sources) and "備援" not in report.source_title(sources)
+    assert len(build_files(CONFIG, result._replace(sources=sources, simulated=status))) == 7
+
+
+def test_prices_keep_both_adjusted_and_traded_values():
+    days = pd.DatetimeIndex(["2024-05-30", "2024-05-31"], tz="Asia/Taipei")
+    raw = pd.DataFrame({"Open": [100.0, 98.0], "Close": [102.0, 99.0], "Adj Close": [51.0, 99.0],
+                        "Dividends": [0.0, 1.0], "Stock Splits": 0.0, "Volume": 1000}, index=days)
+    frame = clean(raw)
+    assert frame["Open"].tolist() == [50, 98] and frame["RawOpen"].tolist() == [100, 98]
+    assert frame["Close"].tolist() == [51, 99] and frame["Dividends"].tolist() == [0, 1]

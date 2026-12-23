@@ -39,7 +39,7 @@ jobs:
       - name: 儲存最新持股與追蹤紀錄
         run: |
           git add basket.csv
-          if [ -f tracking.csv ]; then git add tracking.csv; fi
+          for file in tracking.csv simulation.csv; do if [ -f "$file" ]; then git add "$file"; fi; done
           git diff --cached --quiet && exit 0
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"

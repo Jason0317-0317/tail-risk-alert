@@ -9,10 +9,15 @@ class Config:
     holdings_url: str
     basket_file: str
     tracking_file: str
+    simulation_file: str
     etfs: list[str]
     top_n: int
     rebalance_band: float
     basket_max_age_days: int
+    simulated_capital: float
+    trade_fee: float
+    trade_tax: float
+    benchmarks: dict[str, str]
     index_ticker: str
     vix_ticker: str
     history_start: str
