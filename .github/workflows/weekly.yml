@@ -11,7 +11,7 @@ on:
         default: false
 
 permissions:
-  contents: write # 圖表存到 charts 分支
+  contents: write # 週報存到 charts 分支
   issues: write # 沒有設定信箱時，用 Issue 通知
 
 jobs:

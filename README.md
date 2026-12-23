@@ -28,19 +28,19 @@
 
 ## 通知方式
 
-**預設不需要任何設定**：每週開一則附圖表的 [Issue](../../issues) 並指派給 repo 擁有者，由 GitHub 寄通知到帳號的信箱。沒收到時，請檢查 [GitHub 通知設定](https://github.com/settings/notifications)的 Email 是否開啟。
+**預設不需要任何設定**：每週開一則附 PDF 週報的 [Issue](../../issues) 並指派給 repo 擁有者，由 GitHub 寄通知到帳號的信箱。沒收到時，請檢查 [GitHub 通知設定](https://github.com/settings/notifications)的 Email 是否開啟。
 
-信中有三張圖：
+信件只放本週建議與一張風險圖，完整內容在 PDF 週報（A4 三頁）：
 
-- **風險儀表**：本週對沖建議、下週尾部機率，以及近一年的風險走勢
-- **投資組合**：30 檔的權重與本週漲跌（紅漲綠跌），並標出跌幅屬該股歷史最差 5% 的個股
-- **近一年績效**：組合不對沖、對沖後與加權指數的比較
+1. **摘要**：本週對沖建議、下週尾部機率、近一年風險走勢與對沖績效
+2. **投資組合**：30 檔的權重與本週漲跌（紅漲綠跌），並標出跌幅屬該股歷史最差 5% 的個股
+3. **細節**：對沖計算、回測比較與注意事項
 
-圖檔存在 `charts` 分支，`main` 不受影響。
+歷次週報存在 [`charts` 分支](../../tree/charts)，`main` 不受影響。GitHub 的通知信不能夾帶附件，所以信中放的是 PDF 連結。
 
 ### 選用：改由自己的信箱寄出
 
-信件可以附上約當口數，也不會產生公開的 Issue。在 repo 的 **Settings → Secrets and variables → Actions** 新增：
+PDF 會直接夾帶在信裡，可以附上約當口數，也不會產生公開的 Issue。在 repo 的 **Settings → Secrets and variables → Actions** 新增：
 
 | Secret | 說明 |
 |---|---|
@@ -74,7 +74,7 @@ python -m tail_risk.basket holdings.csv --as-of 2027-01-04
 
 ```bash
 pip install -r requirements.txt
-python -m tail_risk --dry-run --save-charts out
+python -m tail_risk --dry-run --save out
 python -m pytest -q
 ```
 

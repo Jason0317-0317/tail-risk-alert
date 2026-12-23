@@ -6,13 +6,16 @@ from typing import NamedTuple
 
 import pandas as pd
 
-from . import charts, github_issue, mailer, report
+from . import charts, github_issue, mailer, pdf, report
 from .basket import basket_close, load_basket
 from .config import Config, load_config
 from .data import download_prices
 from .features import build_panel
 from .hedge import contracts, hedge_fraction, performance, simulate, weekly_beta
 from .model import BASKET, evaluate, predict_week, walk_forward
+
+
+IMAGE = "risk.png"
 
 
 class Analysis(NamedTuple):
@@ -39,16 +42,14 @@ def weekly_holdings(basket, closes, panel, week) -> pd.DataFrame:
     )
 
 
-def draw(config: Config, analysis: Analysis) -> dict[str, bytes]:
+def build_files(config: Config, analysis: Analysis) -> dict[str, bytes]:
+    """信中的重點圖與完整 PDF 週報。"""
     signal = analysis.signal
     return {
-        "risk": charts.risk_chart(
+        IMAGE: charts.risk_png(
             signal, report.action(signal), analysis.risk_history, config.full_hedge_multiple
         ),
-        "portfolio": charts.portfolio_chart(
-            analysis.holdings, signal.basket_as_of, signal.quantile
-        ),
-        "performance": charts.performance_chart(analysis.weekly),
+        f"tail-risk-{signal.week.date()}.pdf": pdf.build(analysis, config.full_hedge_multiple),
     }
 
 
@@ -111,7 +112,7 @@ def main():
     parser = argparse.ArgumentParser(prog="tail_risk", description="每週尾部風險與對沖提醒")
     parser.add_argument("--config", default="config.yaml")
     parser.add_argument("--dry-run", action="store_true", help="只印出結果，不寄信")
-    parser.add_argument("--save-charts", type=Path, metavar="資料夾", help="把圖表另存成 PNG")
+    parser.add_argument("--save", type=Path, metavar="資料夾", help="把 PDF 週報與圖片另存到資料夾")
     args = parser.parse_args()
 
     config = load_config(args.config)
@@ -128,11 +129,11 @@ def main():
 
     title = report.subject(signal)
     print(f"# {title}\n\n{report.render_text(signal, table, stats, period)}")
-    images = draw(config, analysis)
-    if args.save_charts:
-        args.save_charts.mkdir(parents=True, exist_ok=True)
-        for name, png in images.items():
-            (args.save_charts / f"{name}.png").write_bytes(png)
+    files = build_files(config, analysis)
+    if args.save:
+        args.save.mkdir(parents=True, exist_ok=True)
+        for name, content in files.items():
+            (args.save / name).write_bytes(content)
     if args.dry_run:
         print("dry-run：未寄信")
         return
@@ -142,8 +143,9 @@ def main():
 
     # 三項信箱設定都沒填時改用 GitHub Issue；只填一部分則視為設定錯誤，由 mailer 報錯
     if len(mailer.missing_settings()) == len(mailer.REQUIRED) and github_issue.available():
-        links = github_issue.upload_images(images, str(signal.week.date()))
-        body = report.render_markdown(signal, table, stats, period, links)
+        links = github_issue.upload(files, str(signal.week.date()))
+        (_, image), (pdf_view, pdf_download) = links.values()
+        body = report.render_markdown(signal, image, pdf_view, pdf_download)
         url = github_issue.send(title, body)
         print(f"已建立 Issue，由 GitHub 寄出通知：{url}")
         return
@@ -156,11 +158,12 @@ def main():
             config.contract_multiplier,
         )
         signal = replace(signal, contracts=count)
+        files = build_files(config, analysis._replace(signal=signal))
     mailer.send(
         title,
         report.render_text(signal, table, stats, period),
-        report.render_html(signal, table, stats, period, {name: f"cid:{name}" for name in images}),
-        images,
+        report.render_html(signal, f"cid:{IMAGE}"),
+        files,
     )
     print("已寄出通知信")
 

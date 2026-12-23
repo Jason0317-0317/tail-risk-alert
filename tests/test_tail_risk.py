@@ -8,7 +8,8 @@ import pandas as pd
 import pytest
 
 from tail_risk import github_issue, mailer, model, report
-from tail_risk.__main__ import analyse, draw
+from tail_risk.__main__ import analyse, build_files
+from tail_risk import pdf
 from tail_risk.basket import basket_close, load_basket, rebalance, select
 from tail_risk.config import load_config
 from tail_risk.features import FEATURES, weekly_frame
@@ -188,7 +189,7 @@ def test_report_covers_opening_and_closing_a_hedge(result):
     assert report.should_send(opened, "alert") and "建立對沖" in report.subject(opened)
     assert "口" not in report.render_text(opened, *rest[:3])
     assert "放空 3 口" in report.render_text(replace(opened, contracts=3), *rest[:3])
-    assert "請更新 basket.csv" in report.render_html(replace(opened, basket_stale=True), *rest[:3], {})
+    assert any("請更新 basket.csv" in note for note in report.notes(replace(opened, basket_stale=True)))
 
 
 def test_mail_is_sent_with_login(monkeypatch):
@@ -214,11 +215,14 @@ def test_mail_is_sent_with_login(monkeypatch):
     for key, value in {"SMTP_USER": "a@example.com", "SMTP_PASSWORD": "pw",
                        "MAIL_TO": "b@example.com", "SMTP_HOST": "", "SMTP_PORT": ""}.items():
         monkeypatch.setenv(key, value)
-    mailer.send("主旨", "內文", '<img src="cid:risk">', {"risk": b"png"})
+    mailer.send("主旨", "內文", '<img src="cid:risk.png">', {"risk.png": b"png", "w.pdf": b"%PDF"})
     assert calls[:2] == [("smtp.gmail.com", 465), ("a@example.com", "pw")]
     assert calls[2]["To"] == "b@example.com" and calls[2]["Subject"] == "主旨"
     image = next(part for part in calls[2].walk() if part.get_content_type() == "image/png")
-    assert image["Content-ID"] == "<risk>" and image.get_content() == b"png"
+    assert image["Content-ID"] == "<risk.png>" and image.get_content() == b"png"
+    attachment, = calls[2].iter_attachments()
+    assert attachment.get_filename() == "w.pdf" and attachment.get_content() == b"%PDF"
+    assert calls[2].get_body(("plain",)).get_content().strip() == "內文"
 
 
 def test_missing_mail_settings_fail_loudly(monkeypatch):
@@ -268,16 +272,19 @@ def test_issue_is_assigned_to_owner(github):
 
 
 @pytest.mark.parametrize("exists", [True, False])
-def test_charts_go_to_their_own_branch(github, exists):
+def test_files_go_to_their_own_branch(github, exists):
     fake = github(exists)
-    links = github_issue.upload_images({"risk": b"png"}, "2026-12-18")
+    links = github_issue.upload({"w.pdf": b"%PDF"}, "2026-12-18")
     assert links == {
-        "risk": "https://raw.githubusercontent.com/owner/repo/commits/2026-12-18/risk.png"
+        "w.pdf": (
+            "https://github.com/owner/repo/blob/commits/2026-12-18/w.pdf",
+            "https://raw.githubusercontent.com/owner/repo/commits/2026-12-18/w.pdf",
+        )
     }
     commit = next(p for _, path, p in fake.calls if path == "git/commits")
     tree = next(p for _, path, p in fake.calls if path == "git/trees")
     assert commit["parents"] == (["parent"] if exists else [])
-    assert tree.get("base_tree") == ("old" if exists else None)  # 保留先前每週的圖
+    assert tree.get("base_tree") == ("old" if exists else None)  # 保留先前的週報
     method, path, _ = fake.calls[-1]
     assert (method, path) == (("PATCH", "git/refs/heads/charts") if exists else ("POST", "git/refs"))
     assert not any("main" in path for _, path, _ in fake.calls)
@@ -297,16 +304,17 @@ def test_holdings_list_every_stock_even_without_trades(market):
     )
 
 
-def test_charts_render_in_every_state(result):
+def test_report_files_render_in_every_state(result):
     from dataclasses import replace
 
     halted = result.holdings.assign(weekly_return=np.nan, event_now=False)
     quiet = replace(result.signal, fraction=0.0, previous_fraction=0.0)
     calm = result.risk_history * 0.1
     for case in (result, result._replace(signal=quiet, holdings=halted, risk_history=calm)):
-        images = draw(CONFIG, case)
-        assert list(images) == ["risk", "portfolio", "performance"]
-        assert all(png.startswith(b"\x89PNG") for png in images.values())
+        files = build_files(CONFIG, case)
+        assert list(files) == ["risk.png", "tail-risk-2024-05-31.pdf"]
+        assert files["risk.png"].startswith(b"\x89PNG")
+        assert files["tail-risk-2024-05-31.pdf"].startswith(b"%PDF")
 
 
 def test_risk_history_ends_with_this_weeks_signal(result):
@@ -316,7 +324,14 @@ def test_risk_history_ends_with_this_weeks_signal(result):
     assert result.risk_history.index.is_monotonic_increasing
 
 
-def test_markdown_puts_charts_first(result):
-    body = report.render_markdown(*result[:4], {"risk": "https://example.com/risk.png"})
-    assert body.startswith("![") and "(https://example.com/risk.png)" in body
-    assert "| 本週建議 |" in body and "口" not in body
+def test_mail_body_is_short_and_links_to_pdf(result):
+    body = report.render_markdown(result.signal, "https://e.com/i.png", "https://e.com/v", "https://e.com/d")
+    assert "[開啟完整週報 PDF](https://e.com/v)" in body and "(https://e.com/i.png)" in body
+    assert "|" not in body and len(body) < 400  # 表格都在 PDF 裡
+
+
+def test_wrap_keeps_text_and_never_starts_with_punctuation():
+    text = "回測用目前的三十檔往回推，" * 12
+    lines = pdf._wrap(text, 24)
+    assert "".join(lines) == text and len(lines) > 5
+    assert not any(line.startswith("，") for line in lines)

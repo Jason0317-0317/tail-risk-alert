@@ -6,7 +6,7 @@ import os
 import urllib.error
 import urllib.request
 
-CHART_BRANCH = "charts"  # 圖片放在獨立分支，不弄亂 main 的歷史
+CHART_BRANCH = "charts"  # 週報檔案放在獨立分支，不弄亂 main 的歷史
 
 
 def available() -> bool:
@@ -27,8 +27,11 @@ def _call(method: str, path: str, payload: dict | None = None) -> dict:
         return json.load(response)
 
 
-def upload_images(images: dict[str, bytes], folder: str) -> dict[str, str]:
-    """把圖片提交到 charts 分支，回傳固定在該次提交的網址（舊信件的圖不會被蓋掉）。"""
+def upload(files: dict[str, bytes], folder: str) -> dict[str, tuple[str, str]]:
+    """把檔案提交到 charts 分支，回傳每個檔案的（瀏覽網址, 下載網址）。
+
+    網址固定在該次提交，舊信件的內容不會被之後的週報蓋掉。
+    """
     try:
         parent = _call("GET", f"git/ref/heads/{CHART_BRANCH}")["object"]["sha"]
     except urllib.error.HTTPError as error:
@@ -39,18 +42,18 @@ def upload_images(images: dict[str, bytes], folder: str) -> dict[str, str]:
     tree = {"tree": []}
     if parent:
         tree["base_tree"] = _call("GET", f"git/commits/{parent}")["tree"]["sha"]
-    for name, png in images.items():
+    for name, content in files.items():
         blob = _call(
             "POST", "git/blobs",
-            {"content": base64.b64encode(png).decode(), "encoding": "base64"},
+            {"content": base64.b64encode(content).decode(), "encoding": "base64"},
         )
         tree["tree"].append(
-            {"path": f"{folder}/{name}.png", "mode": "100644", "type": "blob", "sha": blob["sha"]}
+            {"path": f"{folder}/{name}", "mode": "100644", "type": "blob", "sha": blob["sha"]}
         )
     commit = _call(
         "POST", "git/commits",
         {
-            "message": f"{folder} 圖表",
+            "message": f"{folder} 週報",
             "tree": _call("POST", "git/trees", tree)["sha"],
             "parents": [parent] if parent else [],
         },
@@ -59,8 +62,14 @@ def upload_images(images: dict[str, bytes], folder: str) -> dict[str, str]:
         _call("PATCH", f"git/refs/heads/{CHART_BRANCH}", {"sha": commit})
     else:
         _call("POST", "git/refs", {"ref": f"refs/heads/{CHART_BRANCH}", "sha": commit})
-    base = f"https://raw.githubusercontent.com/{os.environ['GITHUB_REPOSITORY']}/{commit}"
-    return {name: f"{base}/{folder}/{name}.png" for name in images}
+    repository = os.environ["GITHUB_REPOSITORY"]
+    return {
+        name: (
+            f"https://github.com/{repository}/blob/{commit}/{folder}/{name}",
+            f"https://raw.githubusercontent.com/{repository}/{commit}/{folder}/{name}",
+        )
+        for name in files
+    }
 
 
 def send(subject: str, body: str) -> str:
