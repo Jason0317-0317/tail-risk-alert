@@ -1,10 +1,12 @@
+import io
+import json
 from datetime import date
 
 import numpy as np
 import pandas as pd
 import pytest
 
-from tail_risk import mailer, model, report
+from tail_risk import github_issue, mailer, model, report
 from tail_risk.__main__ import analyse
 from tail_risk.basket import basket_close, load_basket, rebalance, select
 from tail_risk.config import load_config
@@ -221,3 +223,20 @@ def test_missing_mail_settings_fail_loudly(monkeypatch):
         monkeypatch.delenv(key, raising=False)
     with pytest.raises(RuntimeError, match="SMTP_PASSWORD"):
         mailer.send("s", "t", "h")
+
+
+def test_issue_is_assigned_to_owner(monkeypatch):
+    sent = []
+
+    def fake_urlopen(request, timeout):
+        sent.append(request)
+        return io.BytesIO(b'{"html_url": "https://example.com/1"}')
+
+    monkeypatch.setattr(github_issue.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setenv("GITHUB_TOKEN", "t")
+    monkeypatch.setenv("GITHUB_REPOSITORY", "owner/repo")
+    assert github_issue.available()
+    assert github_issue.send("主旨", "內文") == "https://example.com/1"
+    body = json.loads(sent[0].data)
+    assert sent[0].full_url.endswith("/repos/owner/repo/issues")
+    assert body["title"] == "主旨" and body["assignees"] == ["owner"] and "內文" in body["body"]

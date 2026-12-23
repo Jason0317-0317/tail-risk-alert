@@ -4,7 +4,7 @@ from dataclasses import replace
 
 import pandas as pd
 
-from . import mailer, report
+from . import github_issue, mailer, report
 from .basket import basket_close, load_basket
 from .config import Config, load_config
 from .data import download_prices
@@ -82,6 +82,12 @@ def main():
         return
     if not report.should_send(signal, config.send_when):
         print("本週不需對沖，未寄信")
+        return
+
+    # 三項信箱設定都沒填時改用 GitHub Issue；只填一部分則視為設定錯誤，由 mailer 報錯
+    if len(mailer.missing_settings()) == len(mailer.REQUIRED) and github_issue.available():
+        url = github_issue.send(title, report.render_text(signal, table, stats, period))
+        print(f"已建立 Issue，由 GitHub 寄出通知：{url}")
         return
 
     # 口數會透露組合規模，所以在印出紀錄之後才算，只出現在信裡

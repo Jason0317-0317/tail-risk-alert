@@ -12,6 +12,7 @@ on:
 
 permissions:
   contents: read
+  issues: write # 沒有設定信箱時，用 Issue 通知
 
 jobs:
   alert:
@@ -26,6 +27,7 @@ jobs:
       - run: pip install -r requirements.txt
       - run: python -m tail_risk ${{ inputs.dry_run && '--dry-run' || '' }}
         env:
+          GITHUB_TOKEN: ${{ github.token }}
           SMTP_USER: ${{ secrets.SMTP_USER }}
           SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
           MAIL_TO: ${{ secrets.MAIL_TO }}
