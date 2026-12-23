@@ -312,9 +312,10 @@ def test_report_files_render_in_every_state(result):
     calm = result.risk_history * 0.1
     for case in (result, result._replace(signal=quiet, holdings=halted, risk_history=calm)):
         files = build_files(CONFIG, case)
-        assert list(files) == ["risk.png", "tail-risk-2024-05-31.pdf"]
-        assert files["risk.png"].startswith(b"\x89PNG")
-        assert files["tail-risk-2024-05-31.pdf"].startswith(b"%PDF")
+        document, *pages = files.values()
+        assert list(files) == ["tail-risk-2024-05-31.pdf", "page-1.png", "page-2.png", "page-3.png"]
+        assert document.startswith(b"%PDF")
+        assert all(page.startswith(b"\x89PNG") for page in pages)
 
 
 def test_risk_history_ends_with_this_weeks_signal(result):
@@ -324,10 +325,13 @@ def test_risk_history_ends_with_this_weeks_signal(result):
     assert result.risk_history.index.is_monotonic_increasing
 
 
-def test_mail_body_is_short_and_links_to_pdf(result):
-    body = report.render_markdown(result.signal, "https://e.com/i.png", "https://e.com/v", "https://e.com/d")
-    assert "[開啟完整週報 PDF](https://e.com/v)" in body and "(https://e.com/i.png)" in body
-    assert "|" not in body and len(body) < 400  # 表格都在 PDF 裡
+def test_mail_shows_every_page_without_opening_links(result):
+    pages = [f"https://e.com/{i}.png" for i in (1, 2, 3)]
+    body = report.render_markdown(result.signal, pages, "https://e.com/w.pdf")
+    assert all(f"]({url})" in body for url in pages) and "(https://e.com/w.pdf)" in body
+    assert "| --- |" not in body  # 表格都在頁面圖片裡
+    html = report.render_html(result.signal, ["cid:page-1.png"])
+    assert 'src="cid:page-1.png"' in html
 
 
 def test_wrap_keeps_text_and_never_starts_with_punctuation():

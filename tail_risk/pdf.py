@@ -66,25 +66,33 @@ def _wrap(text: str, limit: int = 96) -> list[str]:
     return [*lines, line]
 
 
-def build(analysis, full_multiple: float) -> bytes:
+def _save(document, page) -> bytes:
+    """把一頁寫進 PDF，並回傳同一頁的 PNG。"""
+    document.savefig(page)
+    image = io.BytesIO()
+    page.savefig(image, format="png", dpi=150, facecolor="white")
+    plt.close(page)
+    return image.getvalue()
+
+
+def build(analysis, full_multiple: float) -> tuple[bytes, list[bytes]]:
+    """回傳 PDF 與每一頁的 PNG；很多手機打不開 GitHub 上的 PDF，信中直接顯示圖片。"""
     signal = analysis.signal
     week = signal.week.date()
-    buffer = io.BytesIO()
+    buffer, images = io.BytesIO(), []
     with plt.rc_context(charts.STYLE), PdfPages(buffer) as document:
         page = _page(week, 1)
         charts.draw_risk(
             _block(page, 0.75, 5.5), signal, report.action(signal), analysis.risk_history, full_multiple
         )
         charts.draw_performance(_block(page, 6.4, 4.6), 4.6, analysis.weekly)
-        document.savefig(page)
-        plt.close(page)
+        images.append(_save(document, page))
 
         page = _page(week, 2)
         charts.draw_portfolio(
             _block(page, 0.75, 10.3), 10.3, analysis.holdings, signal.basket_as_of, signal.quantile
         )
-        document.savefig(page)
-        plt.close(page)
+        images.append(_save(document, page))
 
         page = _page(week, 3)
         bottom = _table(
@@ -102,7 +110,6 @@ def build(analysis, full_multiple: float) -> bytes:
                 page.text(0.07, 1 - y / A4[1], prefix + line, fontsize=10, color=charts.MUTED, va="center")
                 y += 0.24
             y += 0.08
-        document.savefig(page)
-        plt.close(page)
+        images.append(_save(document, page))
         document.infodict()["Title"] = f"尾部風險週報 {week}"
-    return buffer.getvalue()
+    return buffer.getvalue(), images

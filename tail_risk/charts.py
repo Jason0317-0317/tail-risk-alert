@@ -1,12 +1,10 @@
-"""圖表。每個函式畫在呼叫端給的區塊裡，信中的 PNG 與 PDF 週報共用。"""
-
-import io
+"""圖表。每個函式畫在呼叫端給的區塊裡，由 pdf.py 排進週報。"""
 
 import matplotlib
 
 matplotlib.use("Agg")
 import matplotlib.dates as mdates
-import matplotlib.pyplot as plt
+import matplotlib.ticker
 import numpy as np
 import pandas as pd
 
@@ -14,8 +12,6 @@ FONT = "Noto Sans CJK TC"
 INK, MUTED, GRID, AXIS = "#191919", "#666666", "#e7e7e7", "#c2c2c2"
 BLUE, ORANGE, GRAY = "#257de0", "#f47230", "#9c9c9c"
 UP, DOWN = "#dc3c3d", "#00a888"  # 台股慣例：紅漲綠跌（已通過色盲辨識檢查）
-WIDTH = 7.2
-RISK_HEIGHT = 5.4
 
 STYLE = {
     "font.family": [FONT, "DejaVu Sans"],
@@ -40,13 +36,6 @@ STYLE = {
 }
 
 
-def _png(figure) -> bytes:
-    buffer = io.BytesIO()
-    figure.savefig(buffer, format="png", dpi=200, facecolor="white")
-    plt.close(figure)
-    return buffer.getvalue()
-
-
 def _title(figure, height: float, title: str, subtitle: str, top: float) -> None:
     """height 是區塊高度、top 是標題距離上緣，單位都是英吋。"""
     figure.text(0.04, 1 - top / height, title, fontsize=15, fontweight="bold", va="top")
@@ -60,13 +49,6 @@ def _month_axis(ax) -> None:
 
 def _end_dot(ax, x, y, color) -> None:
     ax.plot([x], [y], "o", ms=9, mfc=color, mec="white", mew=2, zorder=5, clip_on=False)
-
-
-def risk_png(signal, action: str, history: pd.Series, full_multiple: float) -> bytes:
-    with plt.rc_context(STYLE):
-        figure = plt.figure(figsize=(WIDTH, RISK_HEIGHT))
-        draw_risk(figure, signal, action, history, full_multiple)
-        return _png(figure)
 
 
 def draw_risk(figure, signal, action: str, history: pd.Series, full_multiple: float) -> None:

@@ -6,7 +6,7 @@ from typing import NamedTuple
 
 import pandas as pd
 
-from . import charts, github_issue, mailer, pdf, report
+from . import github_issue, mailer, pdf, report
 from .basket import basket_close, load_basket
 from .config import Config, load_config
 from .data import download_prices
@@ -14,8 +14,6 @@ from .features import build_panel
 from .hedge import contracts, hedge_fraction, performance, simulate, weekly_beta
 from .model import BASKET, evaluate, predict_week, walk_forward
 
-
-IMAGE = "risk.png"
 
 
 class Analysis(NamedTuple):
@@ -43,14 +41,10 @@ def weekly_holdings(basket, closes, panel, week) -> pd.DataFrame:
 
 
 def build_files(config: Config, analysis: Analysis) -> dict[str, bytes]:
-    """信中的重點圖與完整 PDF 週報。"""
-    signal = analysis.signal
-    return {
-        IMAGE: charts.risk_png(
-            signal, report.action(signal), analysis.risk_history, config.full_hedge_multiple
-        ),
-        f"tail-risk-{signal.week.date()}.pdf": pdf.build(analysis, config.full_hedge_multiple),
-    }
+    """PDF 週報，以及每一頁的圖片。"""
+    document, pages = pdf.build(analysis, config.full_hedge_multiple)
+    files = {f"tail-risk-{analysis.signal.week.date()}.pdf": document}
+    return files | {f"page-{i}.png": page for i, page in enumerate(pages, 1)}
 
 
 def analyse(config: Config, basket: pd.DataFrame, prices, now: pd.Timestamp) -> Analysis:
@@ -144,8 +138,8 @@ def main():
     # 三項信箱設定都沒填時改用 GitHub Issue；只填一部分則視為設定錯誤，由 mailer 報錯
     if len(mailer.missing_settings()) == len(mailer.REQUIRED) and github_issue.available():
         links = github_issue.upload(files, str(signal.week.date()))
-        (_, image), (pdf_view, pdf_download) = links.values()
-        body = report.render_markdown(signal, image, pdf_view, pdf_download)
+        (_, pdf_download), *pages = links.values()
+        body = report.render_markdown(signal, [image for _, image in pages], pdf_download)
         url = github_issue.send(title, body)
         print(f"已建立 Issue，由 GitHub 寄出通知：{url}")
         return
@@ -162,7 +156,7 @@ def main():
     mailer.send(
         title,
         report.render_text(signal, table, stats, period),
-        report.render_html(signal, f"cid:{IMAGE}"),
+        report.render_html(signal, [f"cid:{name}" for name in files if name.endswith(".png")]),
         files,
     )
     print("已寄出通知信")

@@ -125,24 +125,25 @@ def _headline(signal: Signal) -> str:
     return text
 
 
-def render_markdown(signal: Signal, image_url: str, pdf_view: str, pdf_download: str) -> str:
-    """GitHub Issue 的內文：只放重點，其餘都在 PDF。"""
-    return (
-        f"**{_headline(signal)}**\n\n"
-        f"### 📄 [開啟完整週報 PDF]({pdf_view})\n\n"
-        f"手機打不開時請改用[直接下載]({pdf_download})。\n\n"
-        f"![{action(signal)}，對沖程度 {signal.fraction:.0%}]({image_url})\n"
-    )
+PAGES = ("摘要", "投資組合", "細節")
 
 
-def render_html(signal: Signal, image_url: str) -> str:
-    """自有信箱寄出的內文，完整內容在附件 PDF。"""
+def render_markdown(signal: Signal, images: list[str], pdf_url: str) -> str:
+    """GitHub Issue 的內文：直接顯示週報每一頁，最後附 PDF 下載。"""
+    pages = "\n\n".join(f"![週報第 {i} 頁：{name}]({url})" for i, (name, url) in enumerate(zip(PAGES, images), 1))
+    return f"**{_headline(signal)}**\n\n{pages}\n\n[下載 PDF 存檔]({pdf_url})\n"
+
+
+def render_html(signal: Signal, images: list[str]) -> str:
+    """自有信箱寄出的內文，PDF 另外以附件夾帶。"""
     contracts = (
         "" if signal.contracts is None else f"<p>約當放空 {signal.contracts} 口。</p>"
     )
+    pages = "".join(
+        f'<p><img src="{escape(url)}" alt="週報：{name}" width="720" style="max-width:100%;height:auto"></p>'
+        for name, url in zip(PAGES, images)
+    )
     return (
         '<div style="font-family:sans-serif;font-size:14px;line-height:1.5">'
-        f"<p><b>{escape(_headline(signal))}</b></p>{contracts}<p>完整週報請見附件 PDF。</p>"
-        f'<img src="{escape(image_url)}" alt="{escape(action(signal))}" width="720" '
-        'style="max-width:100%;height:auto"></div>'
+        f"<p><b>{escape(_headline(signal))}</b></p>{contracts}{pages}</div>"
     )
