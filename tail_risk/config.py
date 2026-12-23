@@ -14,7 +14,6 @@ class Config:
     top_n: int
     rebalance_band: float
     basket_max_age_days: int
-    simulated_capital: float
     trade_fee: float
     trade_tax: float
     benchmarks: dict[str, str]

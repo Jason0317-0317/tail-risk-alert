@@ -7,12 +7,12 @@ from typing import NamedTuple
 import pandas as pd
 
 from . import github_issue, mailer, pdf, report, simulation, tracking
-from .basket import basket_close, changes, latest_basket, load_basket
+from .basket import changes, latest_basket, load_basket
 from .config import Config, load_config
-from .data import download_prices
+from .data import download_prices, fill_index
 from .features import MARKET_TICKERS, build_panel, market_features
-from .hedge import contracts, hedge_fraction, performance, simulate, weekly_beta
-from .model import BASKET, CURRENT, evaluate, new_model, predict_week, walk_forward
+from .hedge import contracts, hedge_fraction, performance, simulate
+from .model import CURRENT, MARKET, evaluate, new_model, predict_week, walk_forward
 
 
 class Analysis(NamedTuple):
@@ -23,7 +23,7 @@ class Analysis(NamedTuple):
     index_level: float
     holdings: pd.DataFrame  # ticker, name, weight, weekly_return, event_now
     risk_history: pd.DataFrame  # 每個模型一欄，機率是平常的幾倍
-    weekly: pd.DataFrame  # 每週報酬：none、current、new 等
+    weekly: pd.DataFrame  # 大盤每週報酬：none、current、new 等
     log: pd.DataFrame  # tracking.py 的實際追蹤紀錄
     sources: pd.DataFrame | None = None  # 各 ETF 的持股來源；沿用上次組合時為 None
     simulated: simulation.Status | None = None  # 模擬持股；缺行情時為 None
@@ -54,20 +54,20 @@ def load_market(config: Config, prices, now: pd.Timestamp) -> pd.DataFrame | Non
 
 
 def update_simulation(config: Config, saved, basket, prices, now: pd.Timestamp):
-    """回傳 (交易紀錄, 目前狀態)。缺行情時狀態為 None，交易留到下次執行再補。"""
-    trades = simulation.load(config.simulation_file)
-    needed = {*simulation.held_tickers(trades), *saved["ticker"], *config.benchmarks.values()}
+    """回傳 (調整紀錄, 目前狀態)。缺行情時狀態為 None，調整留到下次執行再補。"""
+    log = simulation.load(config.simulation_file)
+    needed = {*simulation.latest(log)["ticker"], *saved["ticker"], *config.benchmarks.values()}
     try:
         prices = prices | download_prices(sorted(needed - set(prices)), config.history_start, attempts=2)
     except RuntimeError as error:
         print(f"模擬持股本週沒有更新：{error}")
-        return trades, None
+        return log, None
     until = (now - pd.Timedelta(hours=6)).normalize()  # 台股 13:30 收盤，之後才有當天的收盤價
     # 用上次存下的組合調整，它在交易日之前就已公布
-    trades = simulation.update(trades, saved, prices, config, until)
-    if trades.empty:
-        return trades, None
-    return trades, simulation.status(trades, basket, prices, config, until)
+    log = simulation.update(log, saved, prices, config, until)
+    if log.empty:
+        return log, None
+    return log, simulation.status(log, basket, prices, config, until)
 
 
 def build_files(config: Config, analysis: Analysis) -> dict[str, bytes]:
@@ -83,9 +83,7 @@ def analyse(
 ) -> Analysis:
     closes = {ticker: frame["Close"] for ticker, frame in prices.items()}
     index = prices[config.index_ticker]
-    value = basket_close(closes, basket, index.index)
-    universe = {BASKET: value, config.index_ticker: index["Close"]}
-    universe |= {ticker: closes[ticker] for ticker in basket["ticker"]}
+    universe = {MARKET: index["Close"]} | {ticker: closes[ticker] for ticker in basket["ticker"]}
     panel = build_panel(
         universe, closes[config.vix_ticker], config.tail_quantile, config.min_history_weeks, now
     )
@@ -94,7 +92,7 @@ def analyse(
         panel = panel.join(market, on="week")
         models["new"] = new_model(market.columns)
 
-    weeks = panel.loc[panel["ticker"] == BASKET, "week"].to_list()
+    weeks = panel.loc[panel["ticker"] == MARKET, "week"].to_list()
     forecasts, risk = {}, {}
     oos = {name: walk_forward(panel, model) for name, model in models.items()}
     for name, model in models.items():
@@ -116,18 +114,16 @@ def analyse(
         weekly_return=current["weekly_return"],
         threshold=current["threshold"],
         event_now=bool(current["event_now"]),
-        beta=float(weekly_beta(value, index["Close"])[weeks[-1]]),
         basket_as_of=basket["as_of"].max(),
         basket_stale=(now - basket["as_of"].max()).days > config.basket_max_age_days,
         weakest=holdings.nsmallest(5, "weekly_return"),
         quantile=config.tail_quantile,
     )
     returns = simulate(
-        oos, value, index, config.full_hedge_multiple, config.hedge_cost_bps,
-        config.hedge_carry_annual,
+        oos, index, config.full_hedge_multiple, config.hedge_cost_bps, config.hedge_carry_annual
     )
     log = tracking.settle(
-        tracking.empty() if log is None else log, prices, config.index_ticker, weeks[-1],
+        tracking.empty() if log is None else log, index, weeks[-1],
         config.hedge_cost_bps, config.hedge_carry_annual,
     )
     return Analysis(
@@ -139,7 +135,7 @@ def analyse(
         holdings=holdings,
         risk_history=pd.DataFrame(risk),
         weekly=returns,
-        log=tracking.record(log, signal, basket, now),
+        log=tracking.record(log, signal, now),
     )
 
 
@@ -157,14 +153,12 @@ def main():
     prices = download_prices(
         [*basket["ticker"], config.index_ticker, config.vix_ticker], config.history_start
     )
+    prices[config.index_ticker] = fill_index(
+        prices[config.index_ticker], simulation.trading_days(basket, prices)
+    )
     log = tracking.load(config.tracking_file)
-    dropped = sorted(tracking.pending_tickers(log) - set(prices))
-    try:
-        prices |= download_prices(dropped, config.history_start, attempts=2)
-    except RuntimeError as error:  # 剔除的個股抓不到時，只是晚點才能結算
-        print(error)
     analysis = analyse(config, basket, prices, now, load_market(config, prices, now), log)
-    trades, simulated = update_simulation(config, saved, basket, prices, now)
+    adjustments, simulated = update_simulation(config, saved, basket, prices, now)
     analysis = analysis._replace(
         sources=sources,
         simulated=simulated,
@@ -194,7 +188,7 @@ def main():
     if basket is not saved:
         basket.to_csv(config.basket_file, index=False, lineterminator="\n")
     tracking.save(analysis.log, config.tracking_file)
-    simulation.save(trades, config.simulation_file)
+    simulation.save(adjustments, config.simulation_file)
     if not report.should_send(signal, config.send_when):
         print("本週不需對沖，未寄信")
         return
@@ -209,12 +203,12 @@ def main():
         print(f"已建立 Issue，由 GitHub 寄出通知：{url}")
         return
 
-    # 口數會透露組合規模，所以在印出紀錄之後才算，只出現在信裡
+    # 口數會透露部位大小，所以在印出紀錄之後才算，只出現在信裡
     portfolio_value = os.environ.get("PORTFOLIO_VALUE")
     if portfolio_value:
         value = float(portfolio_value.replace(",", ""))
         counts = {
-            name: contracts(value, signal.ratio(name), analysis.index_level, config.contract_multiplier)
+            name: contracts(value, signal.forecasts[name].fraction, analysis.index_level, config.contract_multiplier)
             for name in signal.forecasts
         }
         signal = replace(signal, contracts=counts)

@@ -11,7 +11,7 @@ from sklearn.preprocessing import StandardScaler
 
 from .features import FEATURES
 
-BASKET = "BASKET"
+MARKET = "MARKET"  # 加權指數，預測與對沖的對象
 MIN_EVENTS = 20
 
 
@@ -33,7 +33,7 @@ def _boosting():
     )
 
 
-# 組合本身的尾部事件只有數十次，所以兩個模型都把 30 檔個股與大盤的歷史一起拿來訓練。
+# 大盤本身的尾部事件只有數十次，所以兩個模型都把 30 檔個股的歷史一起拿來訓練。
 # 都不使用 class_weight，讓輸出維持真實機率的尺度。
 CURRENT = Model(_logistic, FEATURES)
 
@@ -49,9 +49,9 @@ def fit(rows: pd.DataFrame, model: Model = CURRENT):
 
 
 def predict_week(panel: pd.DataFrame, week: pd.Timestamp, model: Model = CURRENT) -> pd.Series:
-    """站在 week 週末、只用當時已知結果的資料訓練，預測組合下一週。"""
+    """站在 week 週末、只用當時已知結果的資料訓練，預測大盤下一週。"""
     train = panel[panel["label_week"] <= week]
-    row = panel[(panel["ticker"] == BASKET) & (panel["week"] == week)]
+    row = panel[(panel["ticker"] == MARKET) & (panel["week"] == week)]
     result = row.iloc[0].copy()
     result["probability"] = fit(train, model).predict_proba(row[model.features])[0, 1]
     result["base_rate"] = train["target"].mean()
@@ -61,15 +61,15 @@ def predict_week(panel: pd.DataFrame, week: pd.Timestamp, model: Model = CURRENT
 def walk_forward(
     panel: pd.DataFrame, model: Model = CURRENT, initial_weeks: int = 260, step_weeks: int = 26
 ) -> pd.DataFrame:
-    """組合的樣本外預測：逐步往前推，每次只用當時已經知道結果的資料訓練。"""
+    """大盤的樣本外預測：逐步往前推，每次只用當時已經知道結果的資料訓練。"""
     labelled = panel.dropna(subset=["target"])
-    basket = labelled[labelled["ticker"] == BASKET]
+    market = labelled[labelled["ticker"] == MARKET]
     weeks = np.sort(labelled["week"].unique())
     results = []
     for start in range(initial_weeks, len(weeks), step_weeks):
         block = weeks[start : start + step_weeks]
         train = labelled[labelled["label_week"] <= block[0]]
-        test = basket[basket["week"].isin(block)].copy()
+        test = market[market["week"].isin(block)].copy()
         if test.empty or train["target"].sum() < MIN_EVENTS:
             continue
         test["probability"] = fit(train, model).predict_proba(test[model.features])[:, 1]

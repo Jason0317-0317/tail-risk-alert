@@ -74,16 +74,3 @@ def changes(old: pd.DataFrame, new: pd.DataFrame, band: float) -> pd.DataFrame:
     return table.sort_values(
         ["kind", "after"], key=lambda c: c.map(order) if c.name == "kind" else -c, ignore_index=True
     )
-
-
-def basket_close(closes, basket: pd.DataFrame, trading_days, min_stocks: int = 10) -> pd.Series:
-    """以固定權重合成組合淨值；尚未上市的個股先排除，權重按比例分給其他股票。"""
-    weights = basket.set_index("ticker")["weight"]
-    # 先留下交易日再算漲跌：大盤行情偶爾漏掉一天，那天的漲跌要併進下一天，不能消失
-    traded = {t: closes[t][closes[t].index.isin(trading_days)] for t in weights.index}
-    returns = pd.DataFrame({t: close.pct_change() for t, close in traded.items()})
-    returns = returns.where(returns.notna().cumsum() > 60)  # 略過上市初期沒有漲跌幅限制的階段
-    available = returns.notna()
-    daily = (returns.fillna(0) * weights).sum(axis=1) / (available * weights).sum(axis=1)
-    daily = daily[available.sum(axis=1) >= min(min_stocks, len(weights))]
-    return 100 * (1 + daily).cumprod()

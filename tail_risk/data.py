@@ -1,4 +1,6 @@
+import json
 import time
+import urllib.request
 
 import pandas as pd
 import yfinance as yf
@@ -10,7 +12,7 @@ def download_prices(tickers: list[str], start: str, attempts: int = 4) -> dict[s
     for attempt in range(attempts):
         for ticker in [t for t in tickers if t not in prices]:
             try:
-                frame = yf.Ticker(ticker).history(start=start, auto_adjust=False)
+                frame = yf.Ticker(ticker).history(start=start, auto_adjust=True)
             except Exception as error:  # yfinance 對限流與斷線會丟出多種例外
                 print(f"{ticker} 下載失敗：{type(error).__name__}")
                 continue
@@ -25,24 +27,42 @@ def download_prices(tickers: list[str], start: str, attempts: int = 4) -> dict[s
 
 
 def clean(frame: pd.DataFrame) -> pd.DataFrame:
-    """Open、Close 是含息還原價，模型用；其餘是實際成交價等，模擬持股用。"""
-    adjust = frame["Adj Close"] / frame["Close"]
-    frame = pd.DataFrame(
-        {
-            "Open": frame["Open"] * adjust,
-            "Close": frame["Adj Close"],
-            "RawOpen": frame["Open"],
-            "RawClose": frame["Close"],
-            "Dividends": frame["Dividends"],
-            "Splits": frame["Stock Splits"],
-            "Volume": frame["Volume"],
-        }
-    )
     traded = ["Open", "Close"]
-    frame = frame.dropna(subset=traded)
+    frame = frame[[*traded, "Volume"]].dropna(subset=traded)
     frame = frame[(frame[traded] > 0).all(axis=1)]
     frame.index = pd.DatetimeIndex(frame.index.date)
     return frame[~frame.index.duplicated(keep="last")].sort_index()
+
+
+TWSE_INDEX = "https://www.twse.com.tw/rwd/zh/TAIEX/MI_5MINS_HIST?date={}&response=json"
+
+
+def fill_index(index: pd.DataFrame, days: pd.DatetimeIndex) -> pd.DataFrame:
+    """Yahoo 的加權指數偶爾漏掉一天，用證交所的官方指數補上。
+
+    days 是個股有成交的日子。只檢查近兩個月，補不到時保留原樣並印出原因。
+    """
+    index = index.copy()
+    recent = days[days > days[-1] - pd.Timedelta(days=60)]
+    missing = recent.difference(index.index)
+    for month in missing.to_period("M").unique():
+        try:
+            request = urllib.request.Request(
+                TWSE_INDEX.format(month.strftime("%Y%m01")), headers={"User-Agent": "Mozilla/5.0"}
+            )
+            with urllib.request.urlopen(request, timeout=60) as response:
+                rows = json.load(response)["data"]
+        except Exception as error:  # 斷線與改版的錯誤種類很多，缺一天不該讓週報停擺
+            print(f"證交所指數讀取失敗：{type(error).__name__}: {error}")
+            continue
+        for day, opening, _, _, closing in rows:
+            year, rest = day.split("/", 1)  # 民國年
+            date = pd.Timestamp(f"{int(year) + 1911}/{rest}")
+            if date in missing:
+                prices = [float(value.replace(",", "")) for value in (opening, closing)]
+                index.loc[date] = pd.Series(prices, index=["Open", "Close"]).reindex(index.columns)
+                print(f"大盤 {date.date()} 的行情改用證交所資料")
+    return index.sort_index()
 
 
 def find_symbol(code: str) -> str:

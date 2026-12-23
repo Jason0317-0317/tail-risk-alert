@@ -88,7 +88,7 @@ def draw_risk(figure, signal, headlines, summary: str, history: pd.DataFrame, fu
     headlines 是每個模型的（名稱, 建議）；history 每欄是一個模型的機率相對平常的倍數。
     """
     history = history.tail(52)
-    figure.text(0.04, 0.965, "本週建議（台指期空單占組合市值的比例）", fontsize=11, color=MUTED, va="top")
+    figure.text(0.04, 0.965, "本週建議：假設持有整個大盤，台指期要放空多少", fontsize=11, color=MUTED, va="top")
     for x, name in zip((0.04, 0.53), headlines):
         label, advice = headlines[name]
         figure.add_artist(matplotlib.lines.Line2D([x, x], [0.665, 0.90], color=COLORS[name], lw=4))
@@ -97,11 +97,11 @@ def draw_risk(figure, signal, headlines, summary: str, history: pd.DataFrame, fu
             figure.text(x + 0.025, 0.850, "本週無資料", fontsize=24, fontweight="bold", va="top", color=MUTED)
             continue
         forecast = signal.forecasts[name]
-        figure.text(x + 0.025, 0.850, f"{advice} {signal.ratio(name):.0%}", fontsize=24, fontweight="bold", va="top")
+        figure.text(x + 0.025, 0.850, f"{advice} {forecast.fraction:.0%}", fontsize=24, fontweight="bold", va="top")
         figure.text(
             x + 0.025, 0.755,
             f"下週尾部機率 {forecast.probability:.1%}，平常的 {forecast.multiple:.1f} 倍\n"
-            f"對沖程度 {forecast.fraction:.0%}，上週 {forecast.previous_fraction:.0%}",
+            f"上週空單 {forecast.previous_fraction:.0%}",
             fontsize=10.5, color=MUTED, va="top", linespacing=1.5,
         )
     figure.text(0.04, 0.610, summary, fontsize=10.5, color=INK, va="top")
@@ -171,6 +171,43 @@ def draw_portfolio(figure, height: float, holdings: pd.DataFrame, as_of, quantil
         )
 
 
+def draw_simulation(figure, height: float, holdings: pd.DataFrame, steps: list[str]) -> None:
+    """每檔一列：長條是目前比例，直線是目標比例，右邊是漲跌與下次調整。"""
+    count = len(holdings)
+    y = np.arange(count)
+    left, width = 0.25, 0.28
+    ax = figure.add_axes((left, 0.01, width, 1 - 0.42 / height))
+    ax.set_ylim(count - 0.5, -0.5)
+    ax.set_xticks([])
+    ax.spines["bottom"].set_visible(False)
+    ax.set_yticks(y, [f"{r.name_}  {r.ticker.split('.')[0]}" for r in holdings.rename(columns={"name": "name_"}).itertuples()], color=INK, fontsize=10)
+    ax.barh(y, holdings["weight"], height=0.56, color=BLUE)
+    ax.vlines(holdings["target"], y - 0.42, y + 0.42, color=INK, lw=1.8)
+    top = max(holdings["weight"].max(), holdings["target"].max())
+    ax.set_xlim(0, top * 1.05)
+
+    columns = {  # 每欄右緣在區塊中的位置
+        0.63: ("目前比例", [f"{w:.1%}" if w else "—" for w in holdings["weight"]]),
+        0.73: ("目標比例", [f"{t:.1%}" if t else "—" for t in holdings["target"]]),
+        0.86: ("上次調整後漲跌", ["—" if pd.isna(c) else f"{c:+.1%}" for c in holdings["change"]]),
+        0.96: ("下次調整", steps),
+    }
+    ax.annotate("■ 目前比例　| 目標比例", (0, 1), (0, 8), xycoords="axes fraction", textcoords="offset points", fontsize=9.5, color=MUTED)
+    for x, (header, texts) in columns.items():
+        x = (x - left) / width
+        ax.annotate(header, (x, 1), (0, 8), xycoords="axes fraction", textcoords="offset points", fontsize=9.5, color=MUTED, ha="right")
+        for i, text in enumerate(texts):
+            color = INK
+            if header == "上次調整後漲跌" and text != "—":
+                color = DOWN if text.startswith("-") else UP
+            quiet = header == "下次調整" and text == "不動"
+            ax.annotate(
+                text, (x, i), xycoords=ax.get_yaxis_transform(), va="center", ha="right", fontsize=9.5,
+                color=MUTED if quiet else color, annotation_clip=False,
+                fontweight="bold" if header == "下次調整" and not quiet else "normal",
+            )
+
+
 def draw_performance(figure, height: float, weekly: pd.DataFrame, labels: dict[str, str]) -> None:
     """weekly 是每週報酬。畫近一年、起點為 100 的走勢。"""
     names = [name for name in COLORS if name in weekly]
@@ -182,7 +219,7 @@ def draw_performance(figure, height: float, weekly: pd.DataFrame, labels: dict[s
     _title(
         figure, height,
         "近一年最大回檔：" + "、".join(f"{labels[name].removesuffix('對沖') if name != 'none' else labels[name]} {drawdown[name]:.0%}" for name in names),
-        "回測模擬，起點 100 元。用目前的 30 檔往回推，報酬偏高，只適合比較差異",
+        "回測模擬：持有加權指數（不含股利），起點 100 元",
         0.2,
     )
     ax = figure.add_axes((0.08, 0.09, 0.67, 0.68))

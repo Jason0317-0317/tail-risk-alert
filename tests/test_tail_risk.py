@@ -12,11 +12,11 @@ from tail_risk import __main__ as program
 from tail_risk.__main__ import analyse, build_files
 from tail_risk import basket as basket_module
 from tail_risk import holdings, issuers, pdf, simulation
-from tail_risk.basket import basket_close, changes, latest_basket, load_basket, select
+from tail_risk.basket import changes, latest_basket, load_basket, select
 from tail_risk.config import load_config
-from tail_risk.data import clean
+from tail_risk.data import clean, fill_index
 from tail_risk.features import FEATURES, MARKET_TICKERS, market_features, weekly_frame
-from tail_risk.hedge import contracts, hedge_fraction, performance, simulate, weekly_beta
+from tail_risk.hedge import contracts, hedge_fraction, performance, simulate
 
 NOW = pd.Timestamp("2024-06-01 00:17")  # 週六
 CONFIG = load_config()
@@ -227,24 +227,6 @@ def test_saved_basket_is_complete():
     assert basket["ticker"].str.fullmatch(r"\d{4}\.TWO?").all()
 
 
-def test_unlisted_stock_weight_is_redistributed():
-    days = pd.bdate_range("2020-01-01", periods=200)
-    a = pd.Series(1.01 ** np.arange(200), index=days)
-    late = pd.Series(1.0, index=days[150:])  # 只有 50 天資料，還不能納入
-    basket = pd.DataFrame({"ticker": ["A", "B"], "weight": [0.5, 0.5]})
-    value = basket_close({"A": a, "B": late}, basket, days, min_stocks=1)
-    assert value.pct_change().dropna().to_numpy() == pytest.approx(0.01)
-
-
-def test_a_day_missing_from_the_index_does_not_lose_that_days_return():
-    days = pd.bdate_range("2020-01-01", periods=200)
-    close = pd.Series(1.01 ** np.arange(200), index=days)
-    basket = pd.DataFrame({"ticker": ["A"], "weight": [1.0]})
-    full = basket_close({"A": close}, basket, days, min_stocks=1)
-    gap = basket_close({"A": close}, basket, days.delete(150), min_stocks=1)
-    assert gap.iloc[-1] / gap.iloc[50] == pytest.approx(full.iloc[-1] / full[gap.index[50]])
-
-
 # ---- 沒有偷看未來 ----
 
 def test_past_rows_do_not_change_when_future_arrives(market):
@@ -335,20 +317,23 @@ def test_simulation_trades_at_next_open():
         {"week": weeks, "label_week": weeks + pd.Timedelta(days=7), "base_rate": 0.05,
          "probability": [0.05] * 9 + [0.5], "vol_vs_normal": 0.0}
     )
-    returns = simulate({"current": oos}, close, index, 3, cost_bps=0, carry=0)
+    returns = simulate({"current": oos}, index, 3, cost_bps=0, carry=0)
     last = returns.iloc[-1]
     assert returns.index[-1] == signal_week + pd.Timedelta(days=7)
     assert last["none"] == pytest.approx(-0.19, abs=2e-3)
     assert last["current"] - last["none"] == pytest.approx(0.09, abs=2e-3)
 
 
-def test_full_analysis(result):
+def test_full_analysis(result, market):
     signal, table, stats = result[:3]
+    # 預測與對沖的對象是大盤，不是組合
+    close = market[0][CONFIG.index_ticker]["Close"].resample("W-FRI").last()
+    assert signal.weekly_return == pytest.approx(close.iloc[-1] / close.iloc[-2] - 1)
+    assert result.weekly["none"].iloc[-1] == pytest.approx(signal.weekly_return)
     assert signal.week == pd.Timestamp("2024-05-31")
     assert list(signal.forecasts) == ["current", "new"]
     for forecast in signal.forecasts.values():
         assert 0 < forecast.probability < 1 and 0 <= forecast.fraction <= 1
-    assert signal.beta == pytest.approx(1.2, abs=0.25)
     assert not signal.basket_stale
     assert stats["current"]["events"] > 10 and stats["current"]["auc"] > 0.55
     assert table.loc["current", "tail_mean"] > table.loc["none", "tail_mean"]
@@ -368,13 +353,13 @@ def test_report_covers_opening_and_closing_a_hedge(result):
     flat = report.Forecast(0.05, 0.05, 0.0, 0.0)
     quiet = replace(signal, forecasts={"current": flat, "new": flat}, event_now=False)
     close_out = replace(quiet, forecasts={"current": flat, "new": replace(flat, previous_fraction=0.5)})
-    opened = replace(quiet, forecasts={"current": replace(flat, fraction=0.5), "new": flat}, beta=1.2)
+    opened = replace(quiet, forecasts={"current": replace(flat, fraction=0.5), "new": flat})
     assert not report.should_send(quiet, "alert") and report.should_send(quiet, "always")
     assert report.should_send(close_out, "alert") and report.action(close_out.forecasts["new"]) == "可平掉對沖部位"
-    assert report.should_send(opened, "alert") and "現行模型 60%・新模型 0%" in report.subject(opened)
+    assert report.should_send(opened, "alert") and "現行模型 50%・新模型 0%" in report.subject(opened)
     text = report.render_text(replace(opened, contracts={"current": 3, "new": 0}), *rest[:3], result.log)
     assert "放空 3 口" in text
-    # 口數會透露組合規模，沒有設定時不能出現
+    # 口數會透露部位大小，沒有設定時不能出現
     assert "口" not in report.render_text(opened, *rest[:3], result.log)
     assert any("持股資料停在" in note for note in report.notes(replace(opened, basket_stale=True)))
 
@@ -572,40 +557,34 @@ def test_changes_appear_in_the_report(result):
 # ---- 實際追蹤 ----
 
 def tracked(week, current, new, none=np.nan):
-    return {"week": pd.Timestamp(week), "current_ratio": current, "new_ratio": new, "threshold": -0.05,
-            "none": none, "weights": "A:0.6 B:0.4"}
+    return {"week": pd.Timestamp(week), "current_ratio": current, "new_ratio": new, "threshold": -0.05, "none": none}
 
 
-def test_prediction_is_recorded_once_and_only_before_the_next_open(result, market):
-    _, basket = market
+def test_prediction_is_recorded_once_and_only_before_the_next_open(result):
     signal = result.signal
     log = result.log
     assert log["week"].tolist() == [signal.week] and np.isnan(log["none"].iloc[0])
-    assert log["new_ratio"].iloc[0] == pytest.approx(signal.ratio("new"))
-    assert tracking.record(log, signal, basket, NOW) is log
+    assert log["new_ratio"].iloc[0] == pytest.approx(signal.forecasts["new"].fraction)
+    assert tracking.record(log, signal, NOW) is log
     late = pd.Timestamp("2024-06-03 01:00")  # 週一台股開盤後才執行，不算事先預測
-    assert tracking.record(tracking.empty(), signal, basket, late).empty
+    assert tracking.record(tracking.empty(), signal, late).empty
 
 
-def test_settlement_uses_the_recorded_basket_and_real_prices(tmp_path):
+def test_settlement_uses_real_market_prices(tmp_path):
     days = pd.bdate_range("2024-05-20", "2024-06-14")
-    flat = pd.Series(100.0, index=days)
-    fell = flat.where(days < "2024-06-03", 90.0)
+    fell = pd.Series(100.0, index=days).where(days < "2024-06-03", 90.0)
     index = pd.DataFrame({"Open": fell, "Close": fell})  # 週一跳空下跌 10%
-    prices = {"I": index, "A": pd.DataFrame({"Close": fell}), "B": pd.DataFrame({"Close": flat})}
     log = pd.DataFrame([tracked("2024-05-24", 1.0, 0.0, 0.01), tracked("2024-05-31", 0.5, 1.0)])
     log = log.reindex(columns=tracking.COLUMNS)
 
-    waiting = tracking.settle(log, prices, "I", pd.Timestamp("2024-05-31"), 0, 0)
+    waiting = tracking.settle(log, index, pd.Timestamp("2024-05-31"), 0, 0)
     assert np.isnan(waiting["none"].iloc[1])  # 隔週還沒結束
-    done = tracking.settle(log, prices, "I", pd.Timestamp("2024-06-07"), 0, 0).iloc[1]
-    assert done["none"] == pytest.approx(-0.06)
-    assert done["current"] == pytest.approx(0.04)  # 跳空由上週的 100% 部位承擔
-    assert done["new"] == pytest.approx(-0.06)  # 開盤才建立部位，賺不到跳空
-
-    partial = tracking.settle(log, {k: v for k, v in prices.items() if k != "B"}, "I", days[-1], 0, 0)
-    assert np.isnan(partial["none"].iloc[1]) and partial["none"].iloc[0] == 0.01
-    assert tracking.pending_tickers(log) == {"A", "B"}
+    settled = tracking.settle(log, index, pd.Timestamp("2024-06-07"), 0, 0)
+    done = settled.iloc[1]
+    assert done["none"] == pytest.approx(-0.10)
+    assert done["current"] == pytest.approx(0)  # 跳空由上週的 100% 部位承擔
+    assert done["new"] == pytest.approx(-0.10)  # 開盤才建立部位，賺不到跳空
+    assert settled["none"].iloc[0] == 0.01  # 已結算的不再更改
 
     tracking.save(log, tmp_path / "t.csv")
     pd.testing.assert_frame_equal(tracking.load(tmp_path / "t.csv"), log, check_dtype=False)
@@ -624,18 +603,11 @@ def test_tracking_table_fits_and_reports_totals(result):
 
 # ---- 模擬持股 ----
 
-def simulated_prices(**changes):
-    """A 每股 100 元、B 每股 300 元，價格不動，除非 changes 另外指定。"""
+def simulated_prices():
+    """價格不動的假行情，由各測試修改。"""
     days = pd.bdate_range("2024-05-20", "2024-07-31")
-    def frame(price):
-        return pd.DataFrame({"Open": price, "Close": price, "RawOpen": price, "RawClose": price,
-                             "Dividends": 0.0, "Splits": 0.0, "Volume": 1000}, index=days)
-
-    prices = {"A": frame(100.0), "B": frame(300.0), "C": frame(50.0), CONFIG.index_ticker: frame(1.0)}
-    prices |= {ticker: frame(10.0) for ticker in CONFIG.benchmarks.values()}
-    for ticker, edit in changes.items():
-        edit(prices[ticker])
-    return prices
+    frame = pd.DataFrame({"Open": 100.0, "Close": 100.0, "Volume": 1000}, index=days)
+    return {t: frame.copy() for t in ("A", "B", "C", CONFIG.index_ticker, *CONFIG.benchmarks.values())}
 
 
 def weights(as_of, **weight):
@@ -643,57 +615,53 @@ def weights(as_of, **weight):
                          "etf_count": 1, "as_of": pd.Timestamp(as_of)})
 
 
-def test_simulation_buys_whole_shares_after_the_data_is_known():
+def test_simulation_follows_the_monthly_rules(tmp_path):
     from dataclasses import replace
 
-    config = replace(CONFIG, simulated_capital=10_000, trade_fee=0.01, trade_tax=0.02)
+    config = replace(CONFIG, trade_fee=0.01, trade_tax=0.02)
     prices = simulated_prices()
-    first = weights("2024-05-24", A=0.55, B=0.45)
     index = prices[CONFIG.index_ticker]
     prices[CONFIG.index_ticker] = index.drop(pd.Timestamp("2024-05-27"))  # 大盤漏一天不影響交易日
-    trades = simulation.update(simulation.empty(), first, prices, config, pd.Timestamp("2024-05-31"))
-    assert trades["date"].unique().tolist() == [pd.Timestamp("2024-05-27")]  # 公布後的下一個交易日
-    # 5500÷100＝55、4500÷300＝15，加上手續費後現金不夠，所以各少買一點
-    assert trades.set_index("ticker")["shares"].to_dict() == {"A": 54, "B": 14}
-    now = simulation.status(trades, first, prices, config, pd.Timestamp("2024-05-31"))
-    assert now.cash >= 0 and now.total == pytest.approx(10_000 - trades["cost"].sum())
-    # 同一個月不再調整；下個月第一個交易日賣掉剔除的 B、買進 C，A 只偏離一點就不動
-    second = weights("2024-05-31", A=0.545, C=0.455)
+    first = weights("2024-05-24", A=0.5, B=0.5)
+    log = simulation.update(simulation.empty(), first, prices, config, pd.Timestamp("2024-05-31"))
+    assert log["date"].unique().tolist() == [pd.Timestamp("2024-05-27")]  # 公布後的下一個交易日
+    assert log["value"].iloc[0] == pytest.approx(0.99)  # 買進手續費
+
+    second = weights("2024-05-31", A=0.505, C=0.495)
     for ticker in "ABC":  # 6/3 颱風停市，順延到 6/4
         prices[ticker].loc["2024-06-03", "Volume"] = 0
-    same = simulation.update(trades, second, prices, config, pd.Timestamp("2024-05-31"))
-    assert len(same) == 2
-    later = simulation.update(trades, second, prices, config, pd.Timestamp("2024-06-08"))
-    assert later.iloc[:2].equals(trades)  # 舊紀錄不改寫
-    added = later.iloc[2:].set_index("ticker")["shares"]
-    assert (later["date"].iloc[2:] == pd.Timestamp("2024-06-04")).all()
-    assert added["B"] == -trades.set_index("ticker")["shares"]["B"] and added["C"] > 0 and "A" not in added
-    done = simulation.status(later, second, prices, config, pd.Timestamp("2024-06-08"))
-    assert done.cash >= 0 and done.holdings["ticker"].tolist() == ["A", "C"]
-    assert done.total == pytest.approx(10_000 - later["cost"].sum())
+    assert simulation.update(log, second, prices, config, pd.Timestamp("2024-06-03")) is log
+    later = simulation.update(log, second, prices, config, pd.Timestamp("2024-06-08"))
+    assert later.iloc[:2].equals(log)  # 舊紀錄不改寫
+    added = later.iloc[2:].set_index("ticker")
+    assert (added["date"] == pd.Timestamp("2024-06-04")).all() and added["weight"].sum() == pytest.approx(1)
+    # 剔除 B、買進 C；A 只偏離 0.5 個百分點，不主動調整，只跟著補足到 100%
+    assert added["weight"].to_dict() == pytest.approx({"A": 0.5 / 0.995, "C": 0.495 / 0.995})
+    cost = (0.5 / 0.995 - 0.5 + 0.495 / 0.995) * 0.01 + 0.5 * 0.03
+    assert added["cost"].iloc[0] == pytest.approx(cost)
+    assert added["value"].iloc[0] == pytest.approx(0.99 * (1 - cost))
 
-
-def test_simulation_counts_dividends_and_splits(tmp_path):
-    from dataclasses import replace
-
-    def pay(frame):
-        frame.loc["2024-06-05", "Dividends"] = 2.0
-
-    def split(frame):  # 6/10 一股拆兩股，Yahoo 會把之前的價格也改成一半
-        frame.loc["2024-06-10", "Splits"] = 2.0
-        frame[["Open", "Close", "RawOpen", "RawClose"]] /= 2
-
-    trades = pd.DataFrame([("2024-05-27", "A", "甲", 10.0, 100.0, 0.0)], columns=simulation.COLUMNS)
-    trades["date"] = pd.to_datetime(trades["date"])
-    config, target, day = replace(CONFIG, simulated_capital=1_000), weights("2024-05-24", A=1.0), pd.Timestamp("2024-06-21")
-    now = simulation.status(trades, target, simulated_prices(A=pay), config, day)
-    assert now.cash == pytest.approx(20) and now.total == pytest.approx(1_020)
-    now = simulation.status(trades, target, simulated_prices(A=split), config, day)
-    held = now.holdings.iloc[0]
-    assert (held["shares"], held["cost"], held["price"]) == (20, 50, 50) and now.total == pytest.approx(1_000)
-    simulation.save(trades, tmp_path / "s.csv")
-    pd.testing.assert_frame_equal(simulation.load(tmp_path / "s.csv"), trades, check_dtype=False)
+    simulation.save(later, tmp_path / "s.csv")
+    pd.testing.assert_frame_equal(simulation.load(tmp_path / "s.csv"), later, check_dtype=False)
     assert simulation.load(tmp_path / "none.csv").empty
+
+
+def test_simulation_status_shows_drift_and_next_step():
+    prices = simulated_prices()
+    for column in ("Open", "Close"):
+        prices["A"].loc["2024-05-29":, column] = 200.0  # A 漲一倍
+    log = simulation.update(
+        simulation.empty(), weights("2024-05-24", A=0.4, B=0.6), prices, CONFIG, pd.Timestamp("2024-05-31")
+    )
+    now = simulation.status(
+        log, weights("2024-05-31", A=0.575, C=0.425), prices, CONFIG, pd.Timestamp("2024-05-31")
+    )
+    assert now.value == pytest.approx(1.4 * (1 - CONFIG.trade_fee)) and now.day == pd.Timestamp("2024-05-31")
+    held = now.holdings.set_index("ticker")
+    assert held["weight"].to_dict() == pytest.approx({"A": 0.8 / 1.4, "B": 0.6 / 1.4, "C": 0})
+    assert held.loc["A", "change"] == pytest.approx(1) and np.isnan(held.loc["C", "change"])
+    steps = {row.ticker: report.next_step(row) for row in now.holdings.itertuples()}
+    assert steps == {"A": "不動", "B": "賣出", "C": "買進 42.5%"}
 
 
 def test_missing_prices_postpone_the_simulation(monkeypatch, capsys):
@@ -702,35 +670,57 @@ def test_missing_prices_postpone_the_simulation(monkeypatch, capsys):
 
     monkeypatch.setattr(program, "download_prices", broken)
     saved = weights("2024-05-24", A=1.0)
-    trades, status = program.update_simulation(CONFIG, saved, saved, {}, NOW)
-    assert status is None and trades.equals(simulation.load(CONFIG.simulation_file))
+    log, status = program.update_simulation(CONFIG, saved, saved, {}, NOW)
+    assert status is None and log.equals(simulation.load(CONFIG.simulation_file))
     assert "模擬持股本週沒有更新" in capsys.readouterr().out
     assert report.NO_SIMULATION in report.render_holdings(None, None)
 
 
 def test_simulation_and_sources_appear_in_the_report(result):
-    basket = weights("2024-05-24", A=0.5, B=0.4, C=0.1)
-    prices = simulated_prices()
-    trades = simulation.update(simulation.empty(), basket, prices, CONFIG, pd.Timestamp("2024-05-31"))
-    latest = weights("2024-05-31", A=0.3, B=0.7)
-    status = simulation.status(trades, latest, prices, CONFIG, pd.Timestamp("2024-05-31"))
-    steps = {row[0]: row[-1] for row in report.simulation_rows(status)}
-    held = status.holdings.set_index("ticker")["shares"]
-    assert steps["C C"] == f"-{held['C']:,.0f} 股" and steps["A A"].startswith("-") and steps["B B"].startswith("+")
-    assert "投入 100 萬元" in report.simulation_title(status)
-    assert any("D 5.0%" in note for note in report.simulation_notes(status, weights("2024-05-31", A=0.95, D=0.05)))
+    basket, prices = weights("2024-05-24", A=0.5, B=0.4, C=0.1), simulated_prices()
+    day = pd.Timestamp("2024-05-31")
+    log = simulation.update(simulation.empty(), basket, prices, CONFIG, day)
+    status = simulation.status(log, weights("2024-05-31", A=0.3, B=0.7), prices, CONFIG, day)
     sources = pd.DataFrame(
         [(code, date(2024, 5, 31), holdings.OFFICIAL, 50, 100.0, "一致") for code in CONFIG.etfs],
         columns=["etf", "day", "source", "count", "value", "check"],
     )
-    assert "14 檔全部取自官網" in report.source_title(sources) and "備援" not in report.source_title(sources)
+    assert "14 檔全部取自官網" in report.source_title(sources)
+    text = report.render_holdings(sources, status)
+    assert "A A：目前 50.0%｜目標 30.0%｜-20.0%" in text and "C C：目前 10.0%｜目標 0.0%｜賣出" in text
+    assert "萬" not in text and "股數" not in text  # 只用比例表示
     assert len(build_files(CONFIG, result._replace(sources=sources, simulated=status))) == 7
 
 
-def test_prices_keep_both_adjusted_and_traded_values():
+# ---- 行情 ----
+
+def test_clean_drops_bad_rows():
     days = pd.DatetimeIndex(["2024-05-30", "2024-05-31"], tz="Asia/Taipei")
-    raw = pd.DataFrame({"Open": [100.0, 98.0], "Close": [102.0, 99.0], "Adj Close": [51.0, 99.0],
-                        "Dividends": [0.0, 1.0], "Stock Splits": 0.0, "Volume": 1000}, index=days)
-    frame = clean(raw)
-    assert frame["Open"].tolist() == [50, 98] and frame["RawOpen"].tolist() == [100, 98]
-    assert frame["Close"].tolist() == [51, 99] and frame["Dividends"].tolist() == [0, 1]
+    frame = clean(pd.DataFrame({"Open": [0.0, 98.0], "Close": [102.0, 99.0], "Volume": 1, "High": 1}, index=days))
+    assert frame.index.tolist() == [pd.Timestamp("2024-05-31")] and list(frame) == ["Open", "Close", "Volume"]
+
+
+def test_missing_index_day_is_filled_from_the_exchange(monkeypatch, capsys):
+    from tail_risk import data
+
+    days = pd.DatetimeIndex(["2026-12-21", "2026-12-22", "2026-12-23"])
+    index = pd.DataFrame({"Open": 1.0, "Close": 2.0, "Volume": 3.0}, index=days[[0, 2]])
+    answer = {"data": [["115/12/21", "9", "9", "9", "9"], ["115/12/22", "39,224.14", "0", "0", "38,667.49"]]}
+    urls = []
+
+    def fake(request, timeout):
+        urls.append(request.full_url)
+        return io.BytesIO(json.dumps(answer).encode())
+
+    monkeypatch.setattr(data.urllib.request, "urlopen", fake)
+    filled = fill_index(index, days)
+    assert filled.index.equals(days) and len(index) == 2 and "date=20261201&" in urls[0]
+    assert filled.loc["2026-12-22", ["Open", "Close"]].tolist() == [39224.14, 38667.49]
+    assert filled.loc["2026-12-21", "Close"] == 2  # 已有的不改
+    assert fill_index(filled, days).equals(filled) and len(urls) == 1
+
+    def broken(request, timeout):
+        raise OSError("斷線")
+
+    monkeypatch.setattr(data.urllib.request, "urlopen", broken)
+    assert fill_index(index, days).equals(index) and "證交所指數讀取失敗" in capsys.readouterr().out

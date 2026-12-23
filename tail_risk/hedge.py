@@ -1,20 +1,12 @@
-"""把尾部機率換成台指期空單比例，並模擬對沖效果。"""
+"""把尾部機率換成台指期空單比例，並模擬持有大盤時的對沖效果。"""
 
 import numpy as np
 import pandas as pd
-
-BETA_DAYS = 126
 
 
 def hedge_fraction(multiple, full_multiple: float):
     """機率在平常水準以下為 0，線性增加，到 full_multiple 倍時為 1（完全對沖）。"""
     return np.clip((multiple - 1) / (full_multiple - 1), 0, 1)
-
-
-def weekly_beta(basket: pd.Series, index: pd.Series) -> pd.Series:
-    returns = pd.DataFrame({"b": basket.pct_change(), "m": index.pct_change()}).dropna()
-    beta = returns["b"].rolling(BETA_DAYS).cov(returns["m"]) / returns["m"].rolling(BETA_DAYS).var()
-    return beta.resample("W-FRI").last().dropna()
 
 
 def contracts(value: float, ratio: float, index_level: float, multiplier: float) -> int:
@@ -38,16 +30,15 @@ def index_moves(index_prices) -> pd.DataFrame:
     return pd.DataFrame({"gap": opening / close.shift(1) - 1, "intraweek": close / opening - 1})
 
 
-def simulate(forecasts, basket, index_prices, full_multiple, cost_bps, carry) -> pd.DataFrame:
+def simulate(forecasts, index_prices, full_multiple, cost_bps, carry) -> pd.DataFrame:
     """forecasts 是各模型的樣本外預測，第一個是現行模型。
 
-    回傳每週報酬：不對沖、各模型對沖，以及對沖量和現行模型相同的兩個簡單基準。
+    回傳大盤每週報酬：不對沖、各模型對沖，以及對沖量和現行模型相同的兩個簡單基準。
     """
     forecasts = {name: oos.set_index("week") for name, oos in forecasts.items()}
     main, oos = next(iter(forecasts.items()))
     last_week = oos["label_week"].max()  # 之後的一週還沒結束
     moves = index_moves(index_prices)
-    beta = weekly_beta(basket, index_prices["Close"])
 
     signals = pd.DataFrame(
         {
@@ -58,16 +49,14 @@ def simulate(forecasts, basket, index_prices, full_multiple, cost_bps, carry) ->
     rank = oos["vol_vs_normal"].expanding(52).rank(pct=True).fillna(0)
     signals["volatility"] = (rank >= 1 - signals[main].mean()).astype(float)
     signals["constant"] = 1.0
-    ratios = signals.mul(beta.reindex(signals.index), axis=0)
-    ratios = ratios.reindex(moves.loc[signals.index[0] : last_week].index).shift(1).iloc[1:].fillna(0)
+    ratios = signals.reindex(moves.loc[signals.index[0] : last_week].index).shift(1).iloc[1:].fillna(0)
     # 基準調整到與現行模型相同的平均對沖量，比較的才是時機而不是規模
     for name in ("volatility", "constant"):
         average = ratios[name].mean()
         ratios[name] *= ratios[main].mean() / average if average else 0
 
-    weekly = basket.resample("W-FRI").last().dropna().pct_change()
-    result = pd.DataFrame({"none": weekly.reindex(ratios.index)})
     moves = moves.reindex(ratios.index)
+    result = pd.DataFrame({"none": (1 + moves["gap"]) * (1 + moves["intraweek"]) - 1})
     for name in ratios:
         result[name] = result["none"] + hedge_pnl(
             ratios[name], ratios[name].shift(1).fillna(0), moves["gap"], moves["intraweek"],

@@ -125,13 +125,11 @@ def build(analysis, full_multiple: float) -> tuple[bytes, list[bytes]]:
         if (simulated := analysis.simulated) is None:
             _notes(page, 1.1, [report.NO_SIMULATION])
         else:
+            page.text(0.07, 1 - 0.9 / A4[1], "模擬持股：目前比例與下次調整", fontsize=15, fontweight="bold", va="center")
             _figures(page, 1.35, report.simulation_figures(simulated))
-            page.text(0.07, 1 - 0.9 / A4[1], report.simulation_title(simulated), fontsize=15, fontweight="bold", va="center")
-            bottom = _table(
-                page, 1.65, "", report.SIMULATION_HEADERS, report.simulation_rows(simulated),
-                (0.20, 0.08, 0.11, 0.10, 0.11, 0.10, 0.10, 0.10, 0.10), step=0.24, size=9.5, right=range(1, 9),
-            )
-            _notes(page, bottom + 0.08, report.simulation_notes(simulated, analysis.holdings))
+            steps = [report.next_step(row) for row in simulated.holdings.itertuples()]
+            charts.draw_simulation(_block(page, 2.0, 8.25), 8.25, simulated.holdings, steps)
+            _notes(page, 10.4, report.simulation_notes(simulated))
         images.append(_save(document, page))
 
         page = _page(week, 4)
@@ -179,8 +177,8 @@ def build(analysis, full_multiple: float) -> tuple[bytes, list[bytes]]:
             page, bottom + 0.1,
             [
                 report.quality(analysis.stats, analysis.period),
-                f"新模型的資料與設定只用 {report.SPLIT} 年以前挑選，但驗證時同時試了四種做法，"
-                "選出的是其中最好的，所以回測會偏樂觀，要以上方的實際追蹤為準。",
+                "新模型的資料與設定，是先前以 30 檔組合為對象，從四種做法中選出最好的，"
+                "所以回測會偏樂觀，要以上方的實際追蹤為準。",
             ],
         )
         images.append(_save(document, page))

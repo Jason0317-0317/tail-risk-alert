@@ -41,7 +41,6 @@ class Signal:
     weekly_return: float
     threshold: float
     event_now: bool
-    beta: float
     basket_as_of: pd.Timestamp
     basket_stale: bool
     weakest: pd.DataFrame  # ticker, name, weekly_return, event_now
@@ -49,9 +48,6 @@ class Signal:
     changes: pd.DataFrame | None = None  # basket.changes 的結果
     previous_as_of: pd.Timestamp | None = None
     contracts: dict[str, int] | None = None  # 只放進信件，不印到公開的執行紀錄
-
-    def ratio(self, model: str) -> float:
-        return self.forecasts[model].fraction * self.beta
 
 
 def should_send(signal: Signal, send_when: str) -> bool:
@@ -75,7 +71,7 @@ def action(forecast: Forecast) -> str:
 
 
 def subject(signal: Signal) -> str:
-    levels = "・".join(f"{MODELS[name]} {signal.ratio(name):.0%}" for name in signal.forecasts)
+    levels = "・".join(f"{MODELS[name]} {f.fraction:.0%}" for name, f in signal.forecasts.items())
     return f"[尾部風險] 對沖比例 {levels}（{signal.week.date()}）"
 
 
@@ -84,8 +80,7 @@ def summary_rows(signal: Signal) -> list[tuple[str, ...]]:
     forecasts = signal.forecasts
     rows = [
         ("本週建議", *(action(f) for f in forecasts.values())),
-        ("台指期空單", *(f"組合市值的 {signal.ratio(name):.0%}" for name in forecasts)),
-        ("對沖程度", *(f"{f.fraction:.0%}（上週 {f.previous_fraction:.0%}）" for f in forecasts.values())),
+        ("台指期空單", *(f"大盤部位的 {f.fraction:.0%}（上週 {f.previous_fraction:.0%}）" for f in forecasts.values())),
         ("下週尾部機率", *(f"{f.probability:.1%}（平常的 {f.multiple:.1f} 倍）" for f in forecasts.values())),
     ]
     if signal.contracts is not None:
@@ -96,18 +91,16 @@ def summary_rows(signal: Signal) -> list[tuple[str, ...]]:
 def week_summary(signal: Signal) -> str:
     event = f"，已屬歷史最差 {signal.quantile:.0%}" if signal.event_now else ""
     return (
-        f"組合本週報酬 {signal.weekly_return:+.2%}{event}"
-        f"（尾部門檻 {signal.threshold:.2%}，對大盤 beta {signal.beta:.2f}）"
+        f"加權指數本週報酬 {signal.weekly_return:+.2%}{event}（尾部門檻 {signal.threshold:.2%}）"
     )
 
 
 def notes(signal: Signal) -> list[str]:
     items = [
-        "台指期空單 ＝ 對大盤 beta × 對沖程度。口數依設定的組合市值與契約乘數四捨五入。"
-        if signal.contracts is not None
-        else "台指期空單 ＝ 對大盤 beta × 對沖程度。",
+        "預測與對沖的對象是整個大盤（加權指數）。空單比例以持有整個大盤為準，不是為模擬持股的 30 檔設計。"
+        + ("口數依設定的部位金額與契約乘數四捨五入。" if signal.contracts is not None else ""),
         "訊號在週末產生，模擬假設下週第一個開盤成交，放空成本依真實台指期價格校準。",
-        "回測用目前的 30 檔往回推，報酬含後見之明偏誤，只適合比較各種對沖方式的差異，不能當作預期報酬。",
+        "回測的大盤報酬是加權指數，不含股利，所以各種做法的報酬都略為偏低。",
         "期貨有保證金與追繳風險，對沖也可能虧損。本報告僅供研究參考，不構成投資建議。",
     ]
     if "new" not in signal.forecasts:
@@ -176,50 +169,36 @@ def source_notes(signal: Signal, sources: pd.DataFrame | None) -> list[str]:
     if sources is None:
         return [f"本週抓不到完整的最新持股，沿用 {signal.basket_as_of.date()} 的組合。"]
     return [
-        "把各檔 ETF 的同一支股票市值加總，取前 30 大，按金額比例算出權重，就是模擬持股的目標權重。",
+        "把各檔 ETF 的同一支股票市值加總，取前 30 大，按金額比例算出權重，就是模擬持股的目標比例。",
         "股數來自投信官網，市值用官網公布的金額回推收盤價計算。備援是第三方網站籌碼小宇，只在官網抓不到或不完整時使用。",
     ]
 
 
-SIMULATION_HEADERS = ("個股", "股數", "買進均價", "現價", "市值", "損益", "目前權重", "目標權重", "下次調整")
 NO_SIMULATION = "本週缺少部分行情，模擬持股沒有更新，下次執行會補上。"
 
 
-def simulation_title(status) -> str:
-    return f"模擬持股：投入 {status.capital / 1e4:,.0f} 萬元，目前 {status.total / 1e4:,.1f} 萬元"
-
-
-def simulation_rows(status) -> list[tuple[str, ...]]:
-    return [
-        (
-            f"{row.name_} {row.ticker.split('.')[0]}", f"{row.shares:,.0f}", f"{row.cost:,.1f}",
-            f"{row.price:,.1f}", f"{row.value:,.0f}", f"{row.profit:+.1%}", f"{row.weight:.1%}",
-            f"{row.target:.1%}" if row.target else "—", f"{row.step:+,.0f} 股" if row.step else "不動",
-        )
-        for row in status.holdings.rename(columns={"name": "name_"}).itertuples()
-    ]
+def next_step(row) -> str:
+    """模擬持股下次調整的文字；row 是 simulation.Status.holdings 的一列。"""
+    if row.step == 0:
+        return "不動"
+    if row.target == 0:
+        return "賣出"
+    return f"買進 {row.step:.1%}" if row.weight == 0 else f"{row.step:+.1%}"
 
 
 def simulation_figures(status) -> list[tuple[str, str]]:
     return [
-        ("模擬持股報酬", f"{status.profit:+.1%}"),
+        ("模擬持股報酬", f"{status.value - 1:+.1%}"),
         *((f"同期 {name}", f"{value:+.1%}") for name, value in status.benchmarks.items()),
-        ("剩餘現金", f"{status.cash:,.0f} 元"),
-        ("已付交易成本", f"{status.costs:,.0f} 元"),
+        ("累計交易成本", f"{status.cost:.2%}"),
     ]
 
 
-def simulation_notes(status, basket: pd.DataFrame, limit: int = 6) -> list[str]:
-    waiting = basket[~basket["ticker"].isin(status.holdings["ticker"])]
-    items = [
-        f"虛擬資金，不是真實部位。{status.start.date()} 起依簡報規則買進整數股，現價為 {status.day.date()} 收盤，"
-        f"已含股利 {status.dividends:,.0f} 元與手續費、交易稅。",
-        "目標權重來自最新的投信持股。每月第一個交易日才調整，偏離不到 1 個百分點就不動；「下次調整」是用現價試算的股數。",
+def simulation_notes(status) -> list[str]:
+    return [
+        f"{status.start.date()} 起依簡報規則配置，價格到 {status.day.date()} 收盤。報酬含息並已扣手續費與交易稅，不含期貨對沖。",
+        "目標比例來自最新的投信持股。每月第一個交易日才調整，偏離不到 1 個百分點就不動。",
     ]
-    if len(waiting):
-        names = "、".join(f"{n} {w:.1%}" for n, w in zip(waiting["name"][:limit], waiting["weight"]))
-        items.append(f"新進名單、下次買入：{names}" + (f" 等 {len(waiting)} 檔。" if len(waiting) > limit else "。"))
-    return items
 
 
 HEADERS = ("做法", "夏普值", "最差尾部週平均", "最差單週", "最大回檔", "年化報酬")
@@ -312,14 +291,17 @@ def render_holdings(sources, simulated) -> str:
     lines = [source_title(sources), *("- " + " ".join(row) for row in source_rows(sources)), ""]
     if simulated is None:
         return "\n".join([*lines, NO_SIMULATION]) + "\n"
-    lines += [simulation_title(simulated), "｜".join(" ".join(item) for item in simulation_figures(simulated))]
-    lines += ["- " + " ".join(row) for row in simulation_rows(simulated)]
+    lines += ["模擬持股", "｜".join(" ".join(item) for item in simulation_figures(simulated))]
+    lines += [
+        f"- {row.name_} {row.ticker}：目前 {row.weight:.1%}｜目標 {row.target:.1%}｜{next_step(row)}"
+        for row in simulated.holdings.rename(columns={"name": "name_"}).itertuples()
+    ]
     return "\n".join(lines) + "\n"
 
 
 def _headline(signal: Signal) -> str:
     text = "；".join(
-        f"{MODELS[name]}：{action(f)}，空單 {signal.ratio(name):.0%}（尾部機率 {f.probability:.1%}，平常的 {f.multiple:.1f} 倍）"
+        f"{MODELS[name]}：{action(f)}，空單 {f.fraction:.0%}（尾部機率 {f.probability:.1%}，平常的 {f.multiple:.1f} 倍）"
         for name, f in signal.forecasts.items()
     )
     text += "。" + (OBSERVING if "new" in signal.forecasts else NO_NEW)

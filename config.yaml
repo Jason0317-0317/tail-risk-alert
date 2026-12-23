@@ -4,14 +4,13 @@
 holdings_url: https://xiaoyu-etf.pages.dev/data.js
 basket_file: basket.csv
 tracking_file: tracking.csv # 每週預測與實際結果，由程式自動記錄
-simulation_file: simulation.csv # 模擬持股的交易紀錄，由程式自動記錄
+simulation_file: simulation.csv # 模擬持股每次調整後的比例，由程式自動記錄
 etfs: [00981A, 00403A, 00991A, 00982A, 00985A, 00407A, 00405A, 00980A, 00415A, 00993A, 00995A, 00404A, 00994A, 00987A]
 top_n: 30
 rebalance_band: 0.01        # 權重變動超過 1 個百分點才列為需要調整
 basket_max_age_days: 7      # 持股資料超過這個天數，週報會標示資料過舊
 
-# ---- 模擬持股（依簡報：整數股、每月第一個交易日調整）----
-simulated_capital: 1000000  # 虛擬資金，不是真實部位
+# ---- 模擬持股（依簡報：每月第一個交易日調整，只記比例）----
 trade_fee: 0.001425         # 手續費，買賣都收
 trade_tax: 0.003            # 證交稅，賣出才收
 benchmarks: {"0050": 0050.TW, "00981A": 00981A.TW}
@@ -30,7 +29,7 @@ min_history_weeks: 156      # 至少累積幾週歷史才開始計算
 full_hedge_multiple: 3.0
 contract_multiplier: 10     # 每點新台幣：微型臺指 10、小型臺指 50、臺股期貨 200
 hedge_cost_bps: 5           # 回測用：每次調整部位的成本（萬分之）
-hedge_carry_annual: 0.15    # 回測用：放空期貨的年化總成本，讓結果貼近真實台指期（含逆價差與開盤價差）
+hedge_carry_annual: 0.20    # 回測用：放空期貨的年化總成本，讓結果貼近真實台指期（含逆價差與開盤價差）
 
 # always：每週都寄（對沖部位需要每週更新，包含「可以平倉」）；alert：需要對沖或已重挫才寄
 send_when: always
