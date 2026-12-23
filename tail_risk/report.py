@@ -197,7 +197,7 @@ def simulation_figures(status) -> list[tuple[str, str]]:
 def simulation_notes(status) -> list[str]:
     return [
         f"{status.start.date()} 起依簡報規則配置，價格到 {status.day.date()} 收盤。報酬含息並已扣手續費與交易稅，不含期貨對沖。",
-        "目標比例來自最新的投信持股。每月第一個交易日才調整，偏離不到 1 個百分點就不動。",
+        f"每週第一個交易日依投信持股調整，偏離不到 1 個百分點就不動（上次 {status.last_trade.date()}）。",
     ]
 
 

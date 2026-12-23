@@ -615,7 +615,7 @@ def weights(as_of, **weight):
                          "etf_count": 1, "as_of": pd.Timestamp(as_of)})
 
 
-def test_simulation_follows_the_monthly_rules(tmp_path):
+def test_simulation_follows_the_weekly_rules(tmp_path):
     from dataclasses import replace
 
     config = replace(CONFIG, trade_fee=0.01, trade_tax=0.02)
@@ -631,6 +631,12 @@ def test_simulation_follows_the_monthly_rules(tmp_path):
     for ticker in "ABC":  # 6/3 颱風停市，順延到 6/4
         prices[ticker].loc["2024-06-03", "Volume"] = 0
     assert simulation.update(log, second, prices, config, pd.Timestamp("2024-06-03")) is log
+    # 同一週不重複調整；週中才公布的持股，要等到下一週
+    assert simulation.update(log, first, prices, config, pd.Timestamp("2024-05-31")) is log
+    midweek = second.assign(as_of=pd.Timestamp("2024-06-05"))
+    assert simulation.update(log, midweek, prices, config, pd.Timestamp("2024-06-08")) is log
+    waited = simulation.update(log, midweek, prices, config, pd.Timestamp("2024-06-14"))
+    assert waited["date"].max() == pd.Timestamp("2024-06-10")
     later = simulation.update(log, second, prices, config, pd.Timestamp("2024-06-08"))
     assert later.iloc[:2].equals(log)  # 舊紀錄不改寫
     added = later.iloc[2:].set_index("ticker")

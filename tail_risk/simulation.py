@@ -1,6 +1,6 @@
 """模擬持股：照簡報的規則配置，只記比例，用真實行情計算目前狀態。
 
-每月第一個交易日賣出跌出名單者、買入新進者，續留股偏離目標超過設定的幅度才調整。
+每週第一個交易日賣出跌出名單者、買入新進者，續留股偏離目標超過設定的幅度才調整。
 每次都用交易日「之前」就公布的持股，並以當天開盤價計算，所以沒有事後挑選的問題。
 紀錄是每次調整後的比例，只會往後加，不會改寫。
 """
@@ -51,10 +51,14 @@ def trading_days(basket, prices) -> pd.DatetimeIndex:
 
 
 def trade_day(log: pd.DataFrame, basket: pd.DataFrame, days: pd.DatetimeIndex):
-    """該調整的日子：第一次是持股公布後的下一個交易日，之後是每月第一個交易日。"""
-    later = days[days > basket["as_of"].max()]
+    """該調整的日子：第一次是持股公布後的下一個交易日，之後是每週第一個交易日。
+
+    只看持股公布之後的日子；週中才公布的持股，要等到下一週才會用到。
+    """
     if not log.empty:
-        later = later[later.to_period("M") > log["date"].max().to_period("M")]
+        days = days[~days.to_period("W").duplicated()]
+        days = days[days.to_period("W") > log["date"].max().to_period("W")]
+    later = days[days > basket["as_of"].max()]
     return later[0] if len(later) else None
 
 
