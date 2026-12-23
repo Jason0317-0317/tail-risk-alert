@@ -131,29 +131,22 @@ def test_official_shares_come_first_and_are_checked(capsys):
     assert sources["check"].tolist() == ["無法核對"] * 2 and len(alone) == 3
 
 
-def test_every_etf_has_an_official_source():
-    assert {*CONFIG.etfs, *CONFIG.watch_etfs} == set(issuers.SOURCES)
-    assert all(issuers.SOURCES[code][1] for code in CONFIG.etfs)  # 選股用的都直接讀官網
-
-
-def test_watched_etfs_never_change_the_selection(monkeypatch, capsys):
+def test_every_etf_is_selected_and_has_a_source(monkeypatch):
     from dataclasses import replace
 
+    assert set(CONFIG.etfs) == set(issuers.SOURCES) and len(CONFIG.etfs) == 27
+    # 非市值型的持股一樣加總，不分類型
     monkeypatch.setattr(basket_module, "find_symbol", lambda code: f"{code}.TWO")
     monkeypatch.setattr(issuers, "read_all", lambda codes: {})
     monkeypatch.setattr(holdings, "fetch", lambda url: site_data())
-    config = replace(CONFIG, etfs=["E1", "E2"], watch_etfs={}, top_n=2)
-    alone, _ = latest_basket(config, saved_basket())
-    watching = replace(config, watch_etfs={"X": "高息", "E9": "科技"})
-    basket, sources = latest_basket(watching, saved_basket())
-    pd.testing.assert_frame_equal(basket, alone)  # X 重押丙，但不影響前 2 大與權重
-    assert sources["etf"].tolist() == ["E1", "E2", "X"] and "E9 沒有資料" in capsys.readouterr().out
-    assert sources["overlap"].tolist() == pytest.approx([1, 40 / 70, 0])
-    assert report.source_title(sources) == "列入選股：市值型 0 檔取自官網、2 檔用備援"
-    assert [row[0] for row in report.watch_rows(sources)] == ["X・高息"]
-    assert report.source_rows(sources)[-1][4] == "180 億"  # 合計不含參考用的
-    with pytest.raises(ValueError, match="重複"):
-        replace(config, watch_etfs={"E1": "高息"})
+    config = replace(CONFIG, etfs={"E1": "市值型", "E2": "市值型", "X": "高息"}, top_n=2)
+    basket, sources = latest_basket(config, saved_basket())
+    assert basket["name"].tolist() == ["丙", "甲"]
+    assert basket["weight"].tolist() == pytest.approx([130 / 230, 100 / 230], abs=1e-6)
+    assert [row[0] for row in report.source_rows(sources)] == ["E1 ・市值型", "X ・高息", "E2 ・市值型", "合計"]
+    # 任何一檔兩邊都沒有資料時，沿用上次的組合
+    old = saved_basket()
+    assert latest_basket(replace(config, etfs=config.etfs | {"E9": "科技"}), old) == (old, None)
 
 
 def test_issuer_formats(monkeypatch):
@@ -217,7 +210,7 @@ def saved_basket(as_of="2026-12-07"):
 def test_latest_basket_uses_new_holdings_or_keeps_the_saved_one(monkeypatch):
     from dataclasses import replace
 
-    config = replace(CONFIG, etfs=["E1", "E2"], watch_etfs={}, top_n=2)
+    config = replace(CONFIG, etfs={"E1": "市值型", "E2": "市值型"}, top_n=2)
     monkeypatch.setattr(basket_module, "find_symbol", lambda code: f"{code}.TWO")
     monkeypatch.setattr(issuers, "read_all", lambda codes: {})
     monkeypatch.setattr(holdings, "fetch", lambda url: site_data())
@@ -243,7 +236,7 @@ def test_changes_list_only_what_needs_action():
 
 def test_saved_basket_is_complete():
     basket = load_basket(CONFIG.basket_file)
-    assert len(basket) == CONFIG.top_n and len(CONFIG.etfs) == 14
+    assert len(basket) == CONFIG.top_n
     assert basket["weight"].sum() == pytest.approx(1)
     assert basket["ticker"].str.fullmatch(r"\d{4}\.TWO?").all()
 
@@ -745,12 +738,11 @@ def test_simulation_and_sources_appear_in_the_report(result):
     status = simulation.status(log, weights("2024-05-31", A=0.3, B=0.7), prices, CONFIG, day)
     sources = pd.DataFrame(
         [
-            (code, date(2024, 5, 31), holdings.OFFICIAL, 50, 100.0, "一致", CONFIG.watch_etfs.get(code, holdings.SELECTED), 0.8)
-            for code in [*CONFIG.etfs, *CONFIG.watch_etfs]
+            (code, date(2024, 5, 31), holdings.OFFICIAL, 50, 100.0, "一致", kind) for code, kind in CONFIG.etfs.items()
         ],
-        columns=["etf", "day", "source", "count", "value", "check", "kind", "overlap"],
+        columns=["etf", "day", "source", "count", "value", "check", "kind"],
     )
-    assert "14 檔全部取自官網" in report.source_title(sources) and "13 檔" in report.watch_title(sources)
+    assert "27 檔主動 ETF（27 檔直接讀官網）" in report.source_title(sources)
     text = report.render_holdings(sources, status)
     assert "A A：目前 50.0%｜目標 30.0%｜-20.0%" in text and "C C：目前 10.0%｜目標 0.0%｜賣出" in text
     assert "萬" not in text and "股數" not in text  # 只用比例表示

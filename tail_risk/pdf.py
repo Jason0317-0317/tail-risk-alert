@@ -140,11 +140,9 @@ def build(analysis, full_multiple: float) -> tuple[bytes, list[bytes]]:
         sources, bottom = analysis.sources, 1.4
         widths, right = (0.22, 0.09, 0.20, 0.07, 0.13, 0.12, 0.17), (3, 4, 5, 6)
         if rows := report.source_rows(sources):
-            bottom = _table(page, 1.0, report.source_title(sources), report.SOURCE_HEADERS, rows, widths, 0.25, 9.5, right)
+            bottom = _table(page, 1.0, report.source_title(sources), report.SOURCE_HEADERS, rows, widths, 0.285, 10, right)
         else:
             page.text(0.07, 1 - 1.1 / A4[1], report.source_title(sources), fontsize=14, fontweight="bold", va="center")
-        if rows := report.watch_rows(sources):
-            bottom = _table(page, bottom + 0.25, report.watch_title(sources), report.WATCH_HEADERS, rows, widths, 0.25, 9.5, right)
         _notes(page, bottom + 0.05, report.source_notes(signal, sources))
         images.append(_save(document, page))
 

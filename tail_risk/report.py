@@ -3,7 +3,7 @@ from html import escape
 
 import pandas as pd
 
-from .holdings import OFFICIAL, SELECTED
+from .holdings import OFFICIAL
 from .issuers import SOURCES
 from .simulation import HOLD, SIMULATED, history_summary
 
@@ -141,61 +141,35 @@ def change_rows(signal: Signal, limit: int = 9) -> list[tuple[str, ...]]:
 
 
 SOURCE_HEADERS = ("ETF", "資料日", "來源", "檔數", "持股市值", "占合計", "和籌碼小宇核對")
-WATCH_HEADERS = ("ETF", "資料日", "來源", "檔數", "持股市值", "在前 30 大", "和籌碼小宇核對")
-
-
-def _split_sources(sources: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
-    selected = sources["kind"] == SELECTED
-    return sources[selected], sources[~selected]
 
 
 def source_title(sources: pd.DataFrame | None) -> str:
     if sources is None:
         return "投信公布的持股：本週沒有抓到"
-    chosen, _ = _split_sources(sources)
-    official = (chosen["source"] == OFFICIAL).sum()
-    rest = len(chosen) - official
-    return f"列入選股：市值型 {official} 檔" + (f"取自官網、{rest} 檔用備援" if rest else "全部取自官網")
-
-
-def _source_rows(rows: pd.DataFrame, label, share) -> list[tuple[str, ...]]:
-    return [
-        (label(row), f"{row.day:%m/%d}", row.source, f"{row.count_}", f"{row.value:,.0f} 億", f"{share(row):.1%}", row.check)
-        for row in rows.rename(columns={"count": "count_"}).itertuples()
-    ]
-
-
-def _house(code: str) -> str:
-    return f"{code} {SOURCES[code][0]}" if code in SOURCES else code
+    official = (sources["source"] == OFFICIAL).sum()
+    return f"投信公布的持股：{len(sources)} 檔主動 ETF（{official} 檔直接讀官網）"
 
 
 def source_rows(sources: pd.DataFrame | None) -> list[tuple[str, ...]]:
     if sources is None:
         return []
-    chosen, _ = _split_sources(sources)
-    total = chosen["value"].sum()
-    rows = _source_rows(chosen, lambda row: _house(row.etf), lambda row: row.value / total)
+    total = sources["value"].sum()
+    rows = [
+        (
+            f"{row.etf} {SOURCES[row.etf][0] if row.etf in SOURCES else ''}・{row.kind}",
+            f"{row.day:%m/%d}", row.source, f"{row.count_}", f"{row.value:,.0f} 億",
+            f"{row.value / total:.1%}", row.check,
+        )
+        for row in sources.sort_values("value", ascending=False).rename(columns={"count": "count_"}).itertuples()
+    ]
     return [*rows, ("合計", "", "", "", f"{total:,.0f} 億", "100%", "")]
-
-
-def watch_rows(sources: pd.DataFrame | None) -> list[tuple[str, ...]]:
-    """只供參考的 ETF，附上持股市值有多少落在模擬持股的前 30 大。"""
-    if sources is None:
-        return []
-    _, watched = _split_sources(sources)
-    return _source_rows(watched, lambda row: f"{_house(row.etf)}・{row.kind}", lambda row: row.overlap)
-
-
-def watch_title(sources: pd.DataFrame) -> str:
-    return f"只供參考：其他主動 ETF {len(_split_sources(sources)[1])} 檔，不影響模擬持股"
 
 
 def source_notes(signal: Signal, sources: pd.DataFrame | None) -> list[str]:
     if sources is None:
         return [f"本週抓不到完整的最新持股，沿用 {signal.basket_as_of.date()} 的組合。"]
     return [
-        "列入選股的 ETF，同一支股票市值加總後取前 30 大，按金額比例算出權重，就是模擬持股的目標比例。",
-        "「在前 30 大」是該 ETF 的持股市值，有多少屬於模擬持股的前 30 大，越高代表和模擬持股越像。",
+        "同一支股票在各檔 ETF 的市值加總後取前 30 大，按金額比例算出權重，就是模擬持股的目標比例。",
         "市值用官網公布的金額回推收盤價計算。籌碼小宇是第三方網站，用來核對與備援，"
         f"也用來提供還沒接上官網的 {sum(reader is None for _, reader, _ in SOURCES.values())} 檔。",
     ]
@@ -242,6 +216,7 @@ def history_title(status) -> str:
 def history_notes(status) -> list[str]:
     notes = [
         f"兩種做法都在 {status.start.date()} 開盤買進同樣的 30 檔。每週調整會跟著投信換股，單純持有則買進後完全不動。",
+        "起始的 30 檔來自當時的 14 檔市值型 ETF；2026-12-23 起選股範圍擴大為 27 檔主動 ETF。",
         f"價格到 {status.day.date()} 收盤，報酬含息。30 檔已扣手續費與交易稅，都不含期貨對沖。",
     ]
     if status.last_trade == status.start:
@@ -343,8 +318,6 @@ def render_text(signal: Signal, performance, stats, period, log) -> str:
 def render_holdings(sources, simulated) -> str:
     """執行紀錄用的文字版：投信資料來源與模擬持股。"""
     lines = [source_title(sources), *("- " + " ".join(row) for row in source_rows(sources)), ""]
-    if rows := watch_rows(sources):
-        lines += [watch_title(sources), *("- " + " ".join(row) for row in rows), ""]
     if simulated is None:
         return "\n".join([*lines, NO_SIMULATION]) + "\n"
     performance = [NO_HISTORY] if simulated.history is None else _lines(HISTORY_HEADERS, history_rows(simulated))
