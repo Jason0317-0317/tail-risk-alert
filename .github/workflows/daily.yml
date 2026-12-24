@@ -1,0 +1,45 @@
+name: 每日持股資料庫
+
+on:
+  schedule:
+    - cron: "23 23 * * 1-5" # 台灣時間週二到週六 07:23，抓前一個交易日收盤後公布的持股
+  workflow_dispatch:
+    inputs:
+      backfill:
+        description: 每家投信往回補幾次查詢
+        type: number
+        default: 60
+
+permissions:
+  contents: write # 存回 database/，並更新可下載的 SQLite
+
+concurrency: daily-holdings
+
+jobs:
+  holdings:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+          cache: pip
+      - run: pip install -r requirements.txt
+      - run: python -m tail_risk.database --backfill ${{ inputs.backfill || 60 }} --sqlite holdings.db
+      - name: 存回 repo
+        run: |
+          git add database
+          git diff --cached --quiet && exit 0
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "更新每日持股資料庫"
+          git pull --rebase origin main
+          git push origin HEAD:main
+      - name: 更新可下載的資料庫檔案
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view database > /dev/null 2>&1 || gh release create database --latest=false \
+            --title "每日持股資料庫" --notes "holdings.db 是 SQLite 檔，每個交易日更新。內容說明見 README。"
+          gh release upload database holdings.db --clobber

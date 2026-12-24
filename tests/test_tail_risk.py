@@ -11,7 +11,7 @@ from tail_risk import github_issue, mailer, model, report, tracking
 from tail_risk import __main__ as program
 from tail_risk.__main__ import analyse, build_files
 from tail_risk import basket as basket_module
-from tail_risk import holdings, issuers, listed, pdf, simulation
+from tail_risk import database, holdings, issuers, listed, pdf, simulation
 from tail_risk.basket import changes, latest_basket, load_basket, select
 from tail_risk.config import load_config
 from tail_risk.data import clean, fill_index, fill_stock
@@ -135,6 +135,130 @@ def test_official_shares_come_first_and_are_checked(capsys):
     assert holdings.compare(full._replace(day=date(2026, 12, 23)), backup["E1"]) == "資料日不同"
     alone, sources = holdings.combine(funds, {}, ["E1", "E2"])  # 備援網站停擺時只用官網
     assert sources["check"].tolist() == ["無法核對"] * 2 and len(alone) == 3
+
+
+# ---- 每日持股資料庫 ----
+
+def stored(day, etf, source=database.OFFICIAL, **shares):
+    return pd.DataFrame(
+        [(pd.Timestamp(day), etf, t, n, 10.0 * n, 50.0, source) for t, n in shares.items()], columns=database.COLUMNS
+    )
+
+
+def test_database_keeps_what_was_recorded(tmp_path):
+    assert database.load(tmp_path).empty
+    first = pd.concat([stored("2026-11-30", "E1", A=5, B=9), stored("2026-12-01", "E1", A=6),
+                       stored("2026-12-01", "E2", database.BACKUP, C=1)])
+    assert database.add(first, tmp_path) == 3
+    assert sorted(f.name for f in tmp_path.glob("*.csv")) == ["2026-11.csv", "2026-12.csv"]
+    before = (tmp_path / "2026-12.csv").read_text()
+    # 已經記下的不改寫；備援資料會換成官網資料，反過來不行
+    assert database.add(stored("2026-12-01", "E1", A=999), tmp_path) == 0
+    assert database.add(stored("2026-12-01", "E1", database.BACKUP, A=999), tmp_path) == 0
+    assert (tmp_path / "2026-12.csv").read_text() == before
+    assert database.add(stored("2026-12-01", "E2", C=2, D=3), tmp_path) == 1
+    data = database.load(tmp_path)
+    assert data[data["etf"] == "E2"][["ticker", "shares"]].values.tolist() == [["D", 3], ["C", 2]]
+    assert len(data) == 5 and data["day"].is_monotonic_increasing
+
+    database.add_names({"A": "甲", "B": "乙"}, tmp_path)
+    database.add_names({"A": "甲公司", "C": "丙"}, tmp_path)
+    database.build_sqlite(tmp_path, tmp_path / "h.db")
+    database.build_sqlite(tmp_path, tmp_path / "h.db")  # 重做一次也不會重複
+    import sqlite3
+
+    query = "SELECT 日期, 股票名稱, 股數 FROM 持股明細 WHERE ETF = 'E1' ORDER BY 日期, 股數"
+    connection = sqlite3.connect(tmp_path / "h.db")
+    assert connection.execute(query).fetchall() == [("2026-11-30", "甲", 5), ("2026-11-30", "乙", 9), ("2026-12-01", "甲", 6)]
+    connection.close()
+
+
+def test_backfill_asks_week_ends_first_and_skips_what_is_known():
+    days = pd.bdate_range("2026-12-07", "2026-12-16")  # 週一到隔週三
+    have = pd.concat([stored("2026-12-10", "00980A", A=1), stored("2026-12-09", "00980A", database.BACKUP, A=1)])
+    empty = pd.DataFrame({"day": ["2026-12-08"], "etf": ["00980A"]})
+    start = {"00980A": date(2026, 12, 8), "00982A": date(2026, 12, 11), "00405A": date(2026, 12, 8)}
+    groups = database.wanted(CONFIG.etfs, start, days, have, empty)
+    assert set(groups) == {"野村", "群益"}  # 富邦的官網查不到以前的持股
+    # 週五優先，其餘從新到舊；最後一天由每天的抓取負責；備援的那天要重查
+    assert [day.day for _, day, _ in groups["野村"]] == [11, 15, 14, 9]
+    assert all(day == asked for _, day, asked in groups["野村"])
+    # 群益用下一個交易日查詢，週五的持股要用週一查
+    assert groups["群益"][0] == ("00982A", date(2026, 12, 11), date(2026, 12, 14))
+
+
+def test_backfill_tells_missing_data_from_a_broken_site(monkeypatch):
+    monkeypatch.setattr(database.time, "sleep", lambda seconds: None)
+    fund = official(date(2026, 12, 9), ("1111", "甲", 1000, None, 90.0))
+    answers = {7: ValueError("沒有持股檔案"), 8: ConnectionResetError(), 9: fund, 10: fund, 11: ValueError("x")}
+
+    def read(code, asked, site):
+        if isinstance(answers[asked.day], Exception):
+            raise answers[asked.day]
+        return answers[asked.day]
+
+    monkeypatch.setattr(issuers, "read", read)
+    items = [("E1", date(2026, 12, d), date(2026, 12, d)) for d in (7, 8, 9, 10, 11)]
+    found, empty = database.fetch_past(items)
+    assert [rows["day"].iloc[0].day for rows in found] == [9]
+    # 7 日之後網站仍正常，確定沒有資料；8 日是斷線，10、11 日之後沒有再成功過，都留到下次再試
+    assert empty == [("2026-12-07", "E1")]
+    calls = []
+    monkeypatch.setattr(issuers, "read", lambda *args: calls.append(args) or 1 / 0)
+    assert database.fetch_past(items * 3) == ([], []) and len(calls) == database.GIVE_UP
+
+
+def test_daily_capture_survives_a_missing_etf(monkeypatch, capsys):
+    monkeypatch.setattr(holdings, "fetch", lambda url: site_data())
+    monkeypatch.setattr(issuers, "read_all", lambda codes: {
+        "E1": official(date(2026, 12, 22), ("1111", "甲公司", 600_000, 6e9, 54.0), ("2222", "乙公司", 500_000, None, 45.0))
+    })
+    rows = database.collect("", ["E1", "X", "E9"])
+    assert "E9 今天沒有抓到" in capsys.readouterr().out
+    assert rows.groupby("etf")["source"].first().to_dict() == {"E1": database.OFFICIAL, "X": database.BACKUP}
+    assert rows["name"].tolist()[:2] == ["甲", "乙"]
+    monkeypatch.setattr(issuers, "read_all", lambda codes: {})
+    monkeypatch.setattr(holdings, "fetch", lambda url: "維護中")
+    with pytest.raises(RuntimeError):
+        database.collect("", ["E1"])
+
+
+def test_past_holdings_formats(monkeypatch):
+    rows = "".join(f"<tr><td>{c}</td><td>股</td><td>1,000</td><td>9.5%</td></tr>" for c in range(1101, 1111))
+    details = [{"DetailCode": str(c), "DetailName": "股", "Share": 1000, "Amount": 5000.0, "NavRate": 9.5,
+                "TranDate": "/Date(1757606400000)/"} for c in range(1101, 1111)]  # 台灣時間 9/12 零時
+    asked = []
+
+    def answer(content):
+        def read(self, url, payload=None, headers=None):
+            asked.append((url, payload))
+            return content.encode()
+        monkeypatch.setattr(issuers.Site, "read", read)
+
+    for stamp in ("/Date(1757606400000)/", "2025-09-12T00:00:00"):
+        answer(json.dumps({"asset": [{"AssetCode": "GD", "Details": None},
+                                     {"AssetCode": "ST", "Details": [d | {"TranDate": stamp} for d in details]}]}))
+        assert issuers.read("00981A", date(2025, 9, 15)).day == date(2025, 9, 12)
+    assert asked[-1][1]["date"] == "114/09/15"
+    answer("2026-12-24<p>2026/3/13</p><p>每基數實際申購總價金(元)</p>" + rows)
+    fund = issuers.read("00987A", date(2026, 3, 16))
+    assert fund.day == date(2026, 3, 13) and len(fund.rows) == 10 and asked[-1][0].endswith("DataDate=2026-03-16")
+
+
+def test_post_is_resent_when_the_site_asks_for_it():
+    site, calls = issuers.Site(), []
+
+    def fake(request, timeout):
+        calls.append(request.data)
+        if len(calls) < 3:
+            raise urllib.error.HTTPError(request.full_url, 307, "", {"Location": "https://e.com/a"}, None)
+        return io.BytesIO(b"{}")
+
+    site.opener.open = fake
+    assert site.json("https://e.com/a", {"x": 1}) == {} and calls == [b'{"x": 1}'] * 3
+    calls.clear()
+    with pytest.raises(urllib.error.HTTPError):  # 轉到別的網址就不跟
+        site.json("https://e.com/b", {"x": 1})
 
 
 def test_every_etf_is_selected_and_has_a_source(monkeypatch):

@@ -10,6 +10,8 @@ class Config:
     basket_file: str
     tracking_file: str
     simulation_file: str
+    history_file: str
+    database_folder: str
     etfs: dict[str, str]  # 代號：類型
     skipped_etfs: list[str]
     top_n: int

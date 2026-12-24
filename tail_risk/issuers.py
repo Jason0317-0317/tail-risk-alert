@@ -2,6 +2,7 @@
 
 每家網站格式不同，各寫一個讀取函式，統一回傳 (資料日, 持股列)，
 每列是 (代號, 名稱, 股數, 金額或 None, 權重%)。
+部分官網可以查以前的日期，這些函式多一個 day 參數，見 PAST。
 """
 
 import html
@@ -10,6 +11,7 @@ import io
 import json
 import re
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
@@ -19,6 +21,7 @@ from typing import NamedTuple
 import pandas as pd
 
 TIMEOUT = 90  # 第一金的網站常要等半分鐘以上
+TAIWAN = timezone(timedelta(hours=8))
 
 
 class Fund(NamedTuple):
@@ -32,6 +35,7 @@ class Site:
     def __init__(self):
         self.cookies = urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar())
         self.opener = urllib.request.build_opener(self.cookies)
+        self.kept = {}  # 同一次連線可以重複使用的資料，避免查很多天時一直重問
 
     def read(self, url: str, payload: dict | None = None, headers: dict | None = None) -> bytes:
         request = urllib.request.Request(
@@ -40,8 +44,14 @@ class Site:
             headers={"User-Agent": "Mozilla/5.0", "Content-Type": "application/json; charset=utf-8"}
             | (headers or {}),
         )
-        with self.opener.open(request, timeout=TIMEOUT) as response:
-            return response.read()
+        for attempt in range(10):
+            try:
+                with self.opener.open(request, timeout=TIMEOUT) as response:
+                    return response.read()
+            except urllib.error.HTTPError as error:
+                # 307 是請瀏覽器帶著新的 cookie 原封不動重送，urllib 對 POST 不會自動照做
+                if error.code != 307 or error.headers.get("Location") != url or attempt == 9:
+                    raise
 
     def text(self, *args, **kwargs) -> str:
         return self.read(*args, **kwargs).decode("utf-8", errors="replace")
@@ -72,20 +82,30 @@ def _table_rows(page: str) -> list[list[str]]:
     return rows
 
 
-def _uni(site, fund_id):
+def _uni(site, fund_id, day=None):
+    if day:
+        answer = site.json(
+            "https://www.ezmoney.com.tw/ETF/Transaction/GetPCF",
+            {"fundCode": fund_id, "date": f"{day.year - 1911}/{day:%m/%d}", "specificDate": True},
+        )
+        items = next(group["Details"] for group in answer["asset"] if group["AssetCode"] == "ST")
+        stamp = re.fullmatch(r"/Date\((\d+)\)/", items[0]["TranDate"])  # 毫秒
+        shown = datetime.fromtimestamp(int(stamp[1]) / 1000, TAIWAN).date() if stamp else _day(items[0]["TranDate"])
+        return shown, _uni_rows(items)
     page = html.unescape(site.text(f"https://www.ezmoney.com.tw/ETF/Fund/Info?fundCode={fund_id}"))
     groups = re.findall(r'"AssetCode":"ST","AssetName".*?"Details":(\[.*?\])', page)
     items = json.loads(groups[0])
-    return _day(items[0]["TranDate"]), [
-        (i["DetailCode"], i["DetailName"], i["Share"], i["Amount"], i["NavRate"]) for i in items
-    ]
+    return _day(items[0]["TranDate"]), _uni_rows(items)
 
 
-def _fuhhwa(site, fund_id):
+def _uni_rows(items):
+    return [(i["DetailCode"], i["DetailName"], i["Share"], i["Amount"], i["NavRate"]) for i in items]
+
+
+def _fuhhwa(site, fund_id, day=None):
     """網頁只列前 10 大，完整持股在 Excel。假日沒有檔案，所以從今天往回找最近一天。"""
-    today = datetime.now(timezone(timedelta(hours=8))).date()
-    for back in range(15):
-        day = today - timedelta(days=back)
+    today = datetime.now(TAIWAN).date()
+    for day in [day] if day else [today - timedelta(days=back) for back in range(15)]:
         if day.weekday() >= 5:
             continue
         content = site.read(f"https://www.fhtrust.com.tw/api/assetsExcel/{fund_id}/{day:%Y%m%d}")
@@ -95,7 +115,7 @@ def _fuhhwa(site, fund_id):
             stocks = rows[rows[0].str.fullmatch(r"\d{4}", na=False) & rows[4].notna()]
             return _day(label), stocks.values.tolist()
         time.sleep(1)
-    raise ValueError("最近兩週都沒有持股檔案")
+    raise ValueError("沒有持股檔案")
 
 
 def _fubon(site, code):
@@ -103,7 +123,12 @@ def _fubon(site, code):
     return _day(re.search(r"資料日期：\s*(20\d\d/\d\d/\d\d)", page)[1]), _table_rows(page)
 
 
-def _taishin(site, code):
+def _taishin(site, code, day=None):
+    if day:
+        page = site.text(f"https://www.tsit.com.tw/ETF/Home/Pcf/{code}?FundType=ALL&DataDate={day}")
+        text = re.sub(r"<[^>]+>|\s", "", html.unescape(page))
+        shown = re.search(r"(20\d\d/\d+/\d+)每基數實際申購總價金", text)
+        return _day(shown[1]), [(c, n, s, None, w) for c, n, s, w, *_ in _table_rows(page)]
     page = site.text(f"https://www.tsit.com.tw/ETF/Home/ETFSeriesDetail/{code}")
     rows = _table_rows(page)
     before = page[: page.index(f"{rows[0][0]} TT")]
@@ -116,8 +141,9 @@ def _kgi(site, fund_id):
     return _day(day[1]), [(c, n, s, None, w) for c, n, s, w, *_ in _table_rows(page)]
 
 
-def _capital(site, fund_id):
-    data = site.json("https://www.capitalfund.com.tw/CFWeb/api/etf/buyback", {"fundId": fund_id, "date": None})["data"]
+def _capital(site, fund_id, day=None):
+    asked = {"fundId": fund_id, "date": f"{day:%Y/%m/%d}" if day else None}
+    data = site.json("https://www.capitalfund.com.tw/CFWeb/api/etf/buyback", asked)["data"]
     return _day(data["pcf"]["date2"]), [
         (i["stocNo"], i["stocName"], i["share"], None, i["weight"]) for i in data["stocks"]
     ]
@@ -135,9 +161,9 @@ def _shared_format(answer):
     raise ValueError("找不到股票表格")
 
 
-def _nomura(site, code):
+def _nomura(site, code, day=None):
     url = "https://www.nomurafunds.com.tw/API/ETFAPI/api/Fund/GetFundAssets"
-    return _shared_format(site.json(url, {"FundID": code, "SearchDate": None}))
+    return _shared_format(site.json(url, {"FundID": code, "SearchDate": day and str(day)}))
 
 
 def _allianz(site, fund_id):
@@ -168,19 +194,20 @@ def _jpmorgan(site, isin):
     ]
 
 
-def _ctbc(site, code):
-    token = "www.ctbcinvestments.com"
-
+def _ctbc(site, code, day=None):
     def call(name, **fields):
+        token = site.kept.get("token", "www.ctbcinvestments.com")
         url = f"https://www.ctbcinvestments.com.tw/API/{name}?{urllib.parse.urlencode({'token': token})}"
         return site.json(url, fields | {"token": token})["Data"]
 
-    token = call("home/AuthToken")["token"]
-    listed = json.dumps(call("etf/ETFList", IsWithETF="Y"), ensure_ascii=False)
-    fund = next(
-        item for item in map(json.loads, re.findall(r"\{[^{}]*\}", listed)) if item.get("ETF_ID") == code
-    )
-    data = call("etf/ETFHoldingWeight", FID=fund["FID"], StartDate=fund["NAV_DT"])
+    if "funds" not in site.kept:
+        site.kept["token"] = call("home/AuthToken")["token"]
+        listed = json.dumps(call("etf/ETFList", IsWithETF="Y"), ensure_ascii=False)
+        site.kept["funds"] = {
+            item["ETF_ID"]: item for item in map(json.loads, re.findall(r"\{[^{}]*\}", listed)) if "ETF_ID" in item
+        }
+    fund = site.kept["funds"][code]
+    data = call("etf/ETFHoldingWeight", FID=fund["FID"], StartDate=f"{day:%Y/%m/%d}" if day else fund["NAV_DT"])
     stocks = next(group for group in data["FundAssetsDetail"] if group["Code"] == "STOCK")["Data"]
     return _day(data["FundAssets"][0]["資料日期"]), [
         (i["code_"], i["name_"], i["qty_"], i["amount_"], i["weights_"]) for i in stocks
@@ -197,9 +224,9 @@ def _ab(site, isin):
     ]
 
 
-def _first(site, fund_id):
+def _first(site, fund_id, day=None):
     url = "https://www.fsitc.com.tw/WebAPI.aspx/Get_hd"
-    items = json.loads(site.json(url, {"pStrFundID": fund_id, "pStrDate": ""})["d"])
+    items = json.loads(site.json(url, {"pStrFundID": fund_id, "pStrDate": f"{day:%Y/%m/%d}" if day else ""})["d"])
     stocks = [i for i in items if i["group"] == "1"]
     return _day(stocks[0]["sdate"]), [(i["A"], i["B"], i["D"], None, i["C"]) for i in stocks]
 
@@ -237,9 +264,15 @@ SOURCES = {
 }
 
 
-def read(code: str) -> Fund:
+# 官網可以查以前日期的投信。值是要用幾個交易日後的日期去查：
+# 1 代表網站以「申購買回清單」的公告日查詢，內容是前一個交易日的持股
+PAST = {"統一": 1, "群益": 1, "第一金": 1, "台新": 1, "野村": 0, "中信": 0, "復華": 0}
+
+
+def read(code: str, asked: date | None = None, site: Site | None = None) -> Fund:
+    """讀最新持股；有 asked 時查那一天，只有 PAST 裡的投信支援。"""
     _, reader, fund_id = SOURCES[code]
-    day, rows = reader(Site(), fund_id)
+    day, rows = reader(site or Site(), fund_id, *([asked] if asked else []))
     frame = pd.DataFrame(
         [
             (str(c).strip(), str(n).rstrip("*"), _number(s), None if a is None else _number(a), _number(w))

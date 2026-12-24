@@ -6,7 +6,7 @@
 
 import json
 import urllib.request
-from datetime import datetime
+from datetime import date, datetime
 
 import pandas as pd
 
@@ -50,6 +50,12 @@ def fund_types(text: str) -> dict[str, str]:
     """籌碼小宇標示的官方基金類型，例如「主動式國內股票型」。"""
     data, _ = json.JSONDecoder().raw_decode(text[text.index("{"):])
     return {fund["code"]: fund["info"]["etype"] for fund in data["etfs"]}
+
+
+def listing_days(text: str) -> dict[str, date]:
+    """籌碼小宇標示的掛牌日。"""
+    data, _ = json.JSONDecoder().raw_decode(text[text.index("{"):])
+    return {fund["code"]: datetime.strptime(fund["info"]["listed"], "%Y%m%d").date() for fund in data["etfs"]}
 
 
 def new_etfs(url: str, listed: dict[str, str], known) -> list[str]:
@@ -106,7 +112,7 @@ def compare(official: Fund, backup: Fund | None) -> str:
     return "一致" if different == 0 else f"{different} 檔不同"
 
 
-def _choose(code: str, ours: Fund | None, theirs: Fund | None) -> tuple[Fund, str, str] | None:
+def choose(code: str, ours: Fund | None, theirs: Fund | None) -> tuple[Fund, str, str] | None:
     """決定一檔 ETF 用哪個來源，回傳 (持股, 來源, 核對結果)；兩邊都沒有時為 None。"""
     if ours is not None:
         check = compare(ours, theirs)
@@ -123,7 +129,7 @@ def combine(official: dict[str, Fund], backup: dict[str, Fund], etfs):
     positions, sources = [], []
     for code in etfs:
         theirs = backup.get(code)
-        chosen = _choose(code, official.get(code), theirs)
+        chosen = choose(code, official.get(code), theirs)
         if chosen is None:
             raise ValueError(f"{code} 的官網與備援都沒有資料")
         fund, origin, check = chosen
@@ -157,11 +163,15 @@ def domestic(positions: pd.DataFrame, sources: pd.DataFrame, markets: dict[str, 
     return positions[market.notna()].reset_index(drop=True), sources
 
 
-def latest(url: str, etfs, stocks: dict[str, str] | None = None):
+def read_backup(url: str, etfs) -> dict[str, Fund]:
     try:
-        backup = parse(fetch(url), etfs)
+        return parse(fetch(url), etfs)
     except Exception as error:  # 備援網站的錯誤種類很多，抓不到時只用官網
         print(f"籌碼小宇讀取失敗：{type(error).__name__}: {error}")
-        backup = {}
+        return {}
+
+
+def latest(url: str, etfs, stocks: dict[str, str] | None = None):
+    backup = read_backup(url, etfs)
     positions, sources = combine(add_values(issuers.read_all(etfs)), backup, etfs)
     return domestic(positions, sources, stocks)

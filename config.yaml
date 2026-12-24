@@ -5,6 +5,8 @@ holdings_url: https://xiaoyu-etf.pages.dev/data.js
 basket_file: basket.csv
 tracking_file: tracking.csv # 每週預測與實際結果，由程式自動記錄
 simulation_file: simulation.csv # 模擬持股每次調整後的比例，由程式自動記錄
+history_file: history.csv # 模擬開始前，用當時公布的持股重建的比例（python -m tail_risk.past）
+database_folder: database # 每日持股資料庫（python -m tail_risk.database）
 # 代號：類型。類型只用來標示，全部一起加總市值
 etfs:
   # 簡報原本的 14 檔
