@@ -234,12 +234,7 @@ def main():
         }
         analysis = analysis._replace(signal=replace(signal, contracts=counts))
         files = build_files(config, analysis)
-    mailer.send(
-        title,
-        report.render_text(analysis),
-        report.render_html(analysis, {name: f"cid:{name}" for name in files}),
-        files,
-    )
+    mailer.send(title, files)
     print("已寄出通知信")
 
 

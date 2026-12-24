@@ -374,11 +374,12 @@ def test_new_taiwan_etf_is_announced(result, monkeypatch):
     signal = replace(result.signal, new_etfs=found)
     found_new = result._replace(signal=signal)
     for text in (
-        report.render_html(found_new, LINKS), report.render_markdown(found_new, LINKS, None),
+        report.render_markdown(found_new, LINKS, None),
         report.render_text(found_new), "".join(report.source_notes(signal, None)),
     ):
         assert "N1 主動甲、N3 主動丙" in text
-    assert "新掛牌" not in report.render_html(result, LINKS)
+    assert "新掛牌" not in report.render_markdown(result, LINKS, None)
+    assert report.subject(signal).endswith("｜有新 ETF 待決定") and "｜" not in report.subject(result.signal)
     assert "沒有檢查" in report.new_etf_note(result.signal)
     assert "本週沒有新掛牌" in report.new_etf_note(replace(signal, new_etfs=[]))
 
@@ -577,16 +578,19 @@ def test_report_covers_opening_and_closing_a_hedge(result):
     assert not report.should_send(quiet, "alert") and report.should_send(quiet, "always")
     assert report.should_send(close_out, "alert") and report.action(close_out.forecasts["new"]) == "可平掉對沖部位"
     assert report.should_send(opened, "alert") and "現行模型 50%・新模型 0%" in report.subject(opened)
-    text = report.render_html(result._replace(signal=replace(opened, contracts={"current": 3, "new": 0})), LINKS)
-    assert "現行模型 3 口" in text
-    # 口數會透露部位大小，沒有設定時不能出現
+    # 口數會透露部位大小，只出現在寄出的 PDF，不能出現在公開的文字裡
+    counted = result._replace(signal=replace(opened, contracts={"current": 3, "new": 0}))
+    page = pdf.plt.figure()
+    pdf._advice(page, counted, CONFIG.full_hedge_multiple)
+    assert any("本週約當 3 口" in item.get_text() for item in page.findobj(pdf.plt.Text))
+    pdf.plt.close(page)
+    assert "3 口" not in report.render_markdown(counted, LINKS, None) + report.render_text(counted)
     assert "口" not in report.render_text(result._replace(signal=opened))
-    assert "口" not in report.render_html(result._replace(signal=opened), LINKS)
     stale = result._replace(signal=replace(opened, basket_stale=True))
-    assert "持股資料停在" in report.render_html(stale, LINKS) and "持股資料停在" in report.render_text(stale)
+    assert "持股資料停在" in report.render_text(stale) and "｜持股資料停在" in report.subject(stale.signal)
 
 
-def test_mail_is_sent_with_login(monkeypatch):
+def test_mail_has_only_the_pdf_files(monkeypatch):
     calls = []
 
     class FakeSMTP:
@@ -609,21 +613,19 @@ def test_mail_is_sent_with_login(monkeypatch):
     for key, value in {"SMTP_USER": "a@example.com", "SMTP_PASSWORD": "pw",
                        "MAIL_TO": "b@example.com", "SMTP_HOST": "", "SMTP_PORT": ""}.items():
         monkeypatch.setenv(key, value)
-    mailer.send("主旨", "內文", '<img src="cid:risk.png">', {"risk.png": b"png", "w.pdf": b"%PDF"})
+    mailer.send("主旨", {"risk.png": b"png", "w.pdf": b"%PDF", "v.pdf": b"%PDF2"})
     assert calls[:2] == [("smtp.gmail.com", 465), ("a@example.com", "pw")]
     assert calls[2]["To"] == "b@example.com" and calls[2]["Subject"] == "主旨"
-    image = next(part for part in calls[2].walk() if part.get_content_type() == "image/png")
-    assert image["Content-ID"] == "<risk.png>" and image.get_content() == b"png"
-    attachment, = calls[2].iter_attachments()
-    assert attachment.get_filename() == "w.pdf" and attachment.get_content() == b"%PDF"
-    assert calls[2].get_body(("plain",)).get_content().strip() == "內文"
+    parts = [(part.get_content_type(), part.get_filename()) for part in calls[2].walk() if not part.is_multipart()]
+    assert parts == [("application/pdf", "w.pdf"), ("application/pdf", "v.pdf")]  # 沒有內文也沒有圖片
+    assert calls[2].get_body() is None and next(calls[2].iter_attachments()).get_content() == b"%PDF"
 
 
 def test_missing_mail_settings_fail_loudly(monkeypatch):
     for key in mailer.REQUIRED:
         monkeypatch.delenv(key, raising=False)
     with pytest.raises(RuntimeError, match="SMTP_PASSWORD"):
-        mailer.send("s", "t", "h", {})
+        mailer.send("s", {})
 
 
 class FakeGitHub:
@@ -743,7 +745,7 @@ def test_risk_history_ends_with_this_weeks_signal(result):
     assert result.risk_history.index.is_monotonic_increasing
 
 
-def test_mail_shows_every_page_without_opening_links(result):
+def test_issue_shows_every_page_without_opening_links(result):
     pictures = [url for name, url in LINKS.items() if name.endswith(".png")]
     documents = [name for name in LINKS if name.endswith(".pdf")]
     body = report.render_markdown(result, LINKS, None)
@@ -752,11 +754,9 @@ def test_mail_shows_every_page_without_opening_links(result):
     body = report.render_markdown(result, LINKS, "https://pages.example/2024-05-31")
     assert all(f"[開啟 PDF](https://pages.example/2024-05-31/{name})" in body for name in documents)
     assert "下載" not in body and "| --- |" not in body  # 表格都在頁面圖片裡
-    html = report.render_html(result, {name: f"cid:{name}" for name in FILES})
-    assert all(f'src="cid:{name}"' in html for name in FILES if name.endswith(".png"))
-    # 兩份各自成段，先單純持有、再 ML 模型對沖，而且都寫出評分與附件檔名
-    assert html.index("<h2>單純持有（不對沖）") < html.index("holding-4.png") < html.index("<h2>ML 模型對沖") < html.index("ml-hedge-1.png")
-    assert "模型評分：現行模型" in html and all(f"附件 {name}" in html for name in documents)
+    # 兩份各自成段，先單純持有、再 ML 模型對沖，而且寫出評分
+    assert body.index("## 單純持有（不對沖）\n") < body.index("holding-4.png") < body.index("## ML 模型對沖\n") < body.index("ml-hedge-1.png")
+    assert "模型評分：現行模型" in body
 
 
 def test_each_document_keeps_to_its_own_subject():
@@ -986,8 +986,8 @@ def test_rolling_portfolio_is_compared_with_the_index(result):
         ("最大回檔", "-2.0%", "加權指數 0.0%"), ("最差單日", "-1.0%", "加權指數 +0.0%"),
     ]
     assert simulation.period_returns(status.history["滾動調整"], "W").tolist() == pytest.approx([-0.01, -0.01])
-    html = report.render_html(result._replace(simulated=status), LINKS)
-    assert "30 檔投資組合：累計報酬率 -2.0%，本週報酬率 -1.0%" in html
+    body = report.render_markdown(result._replace(simulated=status), LINKS, None)
+    assert "30 檔投資組合：累計報酬率 -2.0%，本週報酬率 -1.0%" in body
 
     # 已賣出的 B 下市、抓不到行情時，只少了走勢圖
     del prices["B"]

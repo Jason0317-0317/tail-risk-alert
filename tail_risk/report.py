@@ -1,5 +1,4 @@
 from dataclasses import dataclass
-from html import escape
 from typing import NamedTuple
 
 import pandas as pd
@@ -62,7 +61,7 @@ class Signal:
     changes: pd.DataFrame | None = None  # basket.changes 的結果
     previous_as_of: pd.Timestamp | None = None
     new_etfs: list[str] | None = None  # 新掛牌、還沒決定要不要納入的 ETF；沒查到名單時為 None
-    contracts: dict[str, int] | None = None  # 只放進信件，不印到公開的執行紀錄
+    contracts: dict[str, int] | None = None  # 只放進寄出的 PDF，不印到公開的執行紀錄或 Issue
 
 
 def should_send(signal: Signal, send_when: str) -> bool:
@@ -87,20 +86,22 @@ def action(forecast: Forecast) -> str:
 
 def subject(signal: Signal) -> str:
     levels = "・".join(f"{MODELS[name]} {f.fraction:.0%}" for name, f in signal.forecasts.items())
-    return f"[尾部風險] 對沖比例 {levels}（{signal.week.date()}）"
+    # 信沒有內文，需要處理的事寫在標題才不會漏看，細節在「投信資料」頁
+    alerts = "".join([
+        "｜有新 ETF 待決定" if signal.new_etfs else "",
+        f"｜持股資料停在 {signal.basket_as_of.date()}" if signal.basket_stale else "",
+    ])
+    return f"[尾部風險] 對沖比例 {levels}（{signal.week.date()}）{alerts}"
 
 
 def summary_rows(signal: Signal) -> list[tuple[str, ...]]:
     """每列是（項目, 現行模型, 新模型）；新模型沒有資料時只有兩欄。"""
     forecasts = signal.forecasts
-    rows = [
+    return [
         ("本週建議", *(action(f) for f in forecasts.values())),
         ("台指期空單", *(f"大盤部位的 {f.fraction:.0%}（上週 {f.previous_fraction:.0%}）" for f in forecasts.values())),
         ("下週尾部機率", *(f"{f.probability:.1%}（平常的 {f.multiple:.1f} 倍）" for f in forecasts.values())),
     ]
-    if signal.contracts is not None:
-        rows.append(("約當口數", *(f"放空 {signal.contracts[name]} 口" for name in forecasts)))
-    return rows
 
 
 def week_summary(signal: Signal) -> str:
@@ -462,8 +463,6 @@ def _leads(analysis) -> dict[str, list[str]]:
     if signal.new_etfs:
         holding.append(new_etf_note(signal))
     hedge = [_headline(signal), f"{score_headline(analysis.stats)}（滿分 100，亂猜是 50 分）。"]
-    if signal.contracts is not None:
-        hedge.append("約當放空：" + "、".join(f"{MODELS[m]} {n} 口" for m, n in signal.contracts.items()) + "。")
     return {HOLDING.slug: holding, HEDGE.slug: hedge}
 
 
@@ -489,17 +488,3 @@ def render_markdown(analysis, links: dict[str, str], online: str | None) -> str:
         pages.append(f"## {document.title}")
         pages += [f"![{document.title}：{page}]({url})" for page, url in _images(document, links)]
     return "\n\n".join([*top, *pages]) + "\n"
-
-
-def render_html(analysis, links: dict[str, str]) -> str:
-    """自有信箱寄出的內文，兩份 PDF 另外以附件夾帶。links 是每個檔案的 cid 網址。"""
-    top, pages = [], []
-    for document in DOCUMENTS:
-        top.append(f"<h3>{document.title}<br><small>附件 {_pdf(document, links)}</small></h3>")
-        top += [f"<p>{escape(text)}</p>" for text in _leads(analysis)[document.slug]]
-        pages.append(f"<h2>{document.title}</h2>")
-        pages += [
-            f'<p><img src="{escape(url)}" alt="{page}" width="720" style="max-width:100%;height:auto"></p>'
-            for page, url in _images(document, links)
-        ]
-    return f'<div style="font-family:sans-serif;font-size:14px;line-height:1.5">{"".join([*top, *pages])}</div>'

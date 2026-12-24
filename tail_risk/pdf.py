@@ -188,7 +188,7 @@ DRAW = {  # 順序和 report.DOCUMENTS 的頁名相同
 
 
 def build(document, analysis, full_multiple: float) -> tuple[bytes, list[bytes]]:
-    """回傳一份 PDF 與每一頁的 PNG；很多手機打不開 GitHub 上的 PDF，信中直接顯示圖片。"""
+    """回傳一份 PDF 與每一頁的 PNG；很多手機打不開 GitHub 上的 PDF，Issue 會直接顯示圖片。"""
     week = analysis.signal.week.date()
     buffer, images = io.BytesIO(), []
     with plt.rc_context(charts.STYLE), PdfPages(buffer) as output:
