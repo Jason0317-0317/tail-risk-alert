@@ -26,7 +26,7 @@ class Document(NamedTuple):
 
 HOLDING = Document(
     "holding", "單純持有（不對沖）",
-    ("投資組合報酬率", "績效比較", "投資組合", "模擬持股", "投信資料"),
+    ("報酬率與績效比較", "投資組合", "模擬持股", "投信資料"),
 )
 HEDGE = Document("ml-hedge", "ML 模型對沖", ("對沖建議", "模型評分", "追蹤與回測"))
 DOCUMENTS = (HOLDING, HEDGE)
@@ -131,9 +131,6 @@ def _weakest(signal: Signal) -> list[str]:
     ]
 
 
-CHANGE_HEADERS = ("個股", "異動", "上次權重", "本次權重")
-
-
 def change_rows(signal: Signal, limit: int = 9) -> list[tuple[str, ...]]:
     if signal.changes is None:
         return []
@@ -226,20 +223,22 @@ def next_step(row) -> str:
     return f"買進 {row.step:.1%}" if row.weight == 0 else f"{row.step:+.1%}"
 
 
-def portfolio_figures(status) -> list[tuple[str, str]]:
-    """投資組合自己的報酬率，每項是（名稱, 數字）。沒有每日走勢時只有累計報酬。"""
-    figures = [("累計報酬率", f"{status.value - 1:+.1%}")]
-    if status.history is not None:
-        net = status.history[[SIMULATED]]
-        row = history_summary(net).loc[SIMULATED]
-        if status.start.year < status.day.year:
-            figures.append(("今年以來", f"{period_returns(net[SIMULATED], 'Y').iloc[-1]:+.1%}"))
-        figures += [
-            ("本週報酬率", f"{period_returns(net[SIMULATED], 'W').iloc[-1]:+.1%}"),
-            ("最大回檔", f"{row.drawdown:.1%}"),
-            ("最差單日", f"{row.worst_day:.1%}"),
-        ]
-    return figures[:4]
+def portfolio_figures(status) -> list[tuple[str, str, str]]:
+    """每項是（名稱, 30 檔的數字, 對照的同一項）。沒有每日走勢時只有累計報酬。"""
+    if status.history is None:
+        return [("累計報酬率", f"{status.value - 1:+.1%}", "")]
+    net = status.history.ffill()
+    summary = history_summary(status.history)
+    rows = {"累計報酬率": summary["total"]}
+    if status.start.year < status.day.year:
+        rows["今年以來"] = net.apply(lambda column: period_returns(column, "Y").iloc[-1])
+    rows["本週報酬率"] = net.apply(lambda column: period_returns(column, "W").iloc[-1])
+    rows |= {"最大回檔": summary["drawdown"], "最差單日": summary["worst_day"]}
+    against = net.columns[1]
+    return [
+        (name, *(f"{prefix}{row[column]:{'.1%' if name == '最大回檔' else '+.1%'}}" for prefix, column in (("", SIMULATED), (f"{against} ", against))))
+        for name, row in rows.items()
+    ]
 
 
 def portfolio_period(status) -> str:
@@ -248,15 +247,16 @@ def portfolio_period(status) -> str:
 
 def portfolio_notes(status) -> list[str]:
     notes = [
-        "這一頁只有模擬持股的 30 檔本身，不含大盤、其他 ETF 或期貨對沖。和加權指數的比較在下一頁。",
-        "報酬率含股利，已扣手續費與交易稅，並依照每週滾動調整後的實際比例計算。",
+        f"每週第一個交易日跟著投信持股滾動調整，到目前調整過 {status.adjusted} 次，累計交易成本 {status.cost:.2%}，報酬已扣除。",
+        "30 檔的報酬含股利，加權指數不含，所以這樣比較對 30 檔稍微有利。兩者都不含期貨對沖。",
     ]
+    scope = "2026-12-08 起是 14 檔市值型 ETF，12-23 起擴大為 27 檔主動 ETF"
     if status.recorded == status.start:
-        return [*notes, f"模擬從 {status.start.date()} 開始。"]
+        return [*notes, f"模擬從 {status.start.date()} 開始。選股範圍 {scope}。"]
     return [
         *notes,
-        f"{status.recorded.date()} 起是每週實際記錄。之前是重建的：每週都用當時投信已公布的持股選出 30 檔，"
-        "沒有用現在的名單倒推。",
+        f"{status.recorded.date()} 起是每週實際記錄。之前用當時投信已公布的持股重建，沒有用現在的名單倒推。",
+        f"選股範圍 {scope}，更早只有官網查得到的。",
         f"台股主動式 ETF 在 2025 年 5 月才出現，滿 3 檔後從 {status.start.date()} 算起，更早沒有持股可用。",
     ]
 
@@ -277,20 +277,20 @@ def history_rows(status) -> list[tuple[str, ...]]:
 
 def history_title(status) -> str:
     total = history_summary(status.history)["total"]
-    title = f"30 檔滾動調整 {total[SIMULATED]:+.1%}"
     against = total.index[1]
     gap = 100 * (total[SIMULATED] - total[against])
-    return f"{title}，比{against}{'多賺' if gap >= 0 else '少賺'} {abs(gap):.1f} 個百分點"
+    return f"累計報酬率：比{against}{'多賺' if gap >= 0 else '少賺'} {abs(gap):.1f} 個百分點"
 
 
-def history_notes(status) -> list[str]:
-    return [
-        f"30 檔從 {status.start.date()} 開始，每週第一個交易日跟著投信持股滾動調整，到目前調整過 {status.adjusted} 次。",
-        "選股範圍 2026-12-08 起是 14 檔市值型 ETF，12-23 起擴大為 27 檔主動 ETF。"
-        + ("之前只計入官網查得到歷史持股的 ETF。" if status.recorded > status.start else ""),
-        f"價格到 {status.day.date()} 收盤。30 檔的報酬含股利，已扣手續費與交易稅，不含期貨對沖。",
-        "加權指數不含股利，所以這樣比較對 30 檔稍微有利。",
-    ]
+def change_note(signal: Signal) -> list[str]:
+    """和上次相比的持股異動，寫成一句話；沒有異動時是空的。"""
+    if signal.changes is None or signal.changes.empty:
+        return []
+    names = signal.changes.groupby("kind", sort=False)["name"].agg(list)
+    parts = [f"{kind} {'、'.join(names[kind])}" for kind in ("新進", "剔除") if kind in names]
+    if rest := sum(len(names[kind]) for kind in names.index if kind not in ("新進", "剔除")):
+        parts.append(f"{rest} 檔權重有變")
+    return [f"投信持股異動（和 {signal.previous_as_of.date()} 相比）：{'；'.join(parts)}。"]
 
 
 def simulation_notes(status) -> list[str]:
@@ -449,7 +449,7 @@ def _headline(signal: Signal) -> str:
 
 
 def portfolio_headline(status) -> str:
-    figures = "，".join(f"{n} {v}" for n, v in portfolio_figures(status) if n not in ("最大回檔", "最差單日"))
+    figures = "，".join(f"{n} {v}" for n, v, _ in portfolio_figures(status) if n not in ("最大回檔", "最差單日"))
     return f"30 檔投資組合：{figures}（{portfolio_period(status)}）。"
 
 

@@ -100,28 +100,12 @@ def _return(page, analysis, _):
     status = analysis.simulated
     if _missing_simulation(page, status):
         return
+    labels = [report.history_label(name) for name in status.history]
     charts.draw_return(
-        _block(page, 0.75, 8.6), 8.6, status.history[report.SIMULATED],
-        report.portfolio_figures(status), report.portfolio_period(status),
+        _block(page, 0.75, 8.6), 8.6, status.history.set_axis(labels, axis=1),
+        report.portfolio_figures(status), report.portfolio_period(status), report.history_title(status),
     )
-    _notes(page, 9.7, report.portfolio_notes(status))
-
-
-def _comparison(page, analysis, _):
-    status = analysis.simulated
-    if _missing_simulation(page, status):
-        return
-    labels = {name: report.history_label(name) for name in status.history}
-    charts.draw_history(_block(page, 0.75, 4.1), 4.1, status.history, report.history_title(status), labels)
-    bottom = _table(
-        page, 5.1, "績效比較", report.HISTORY_HEADERS, report.history_rows(status),
-        (0.28, 0.17, 0.18, 0.17, 0.20), right=(1, 2, 3, 4),
-    )
-    bottom = _notes(page, bottom + 0.05, report.history_notes(status))
-    signal = analysis.signal
-    if rows := report.change_rows(signal, limit=6):
-        title = f"持股異動（和 {signal.previous_as_of.date()} 相比）"
-        _table(page, bottom + 0.2, title, report.CHANGE_HEADERS, rows, (0.34, 0.20, 0.23, 0.23))
+    _notes(page, 9.6, report.portfolio_notes(status))
 
 
 def _portfolio(page, analysis, _):
@@ -139,7 +123,7 @@ def _simulated_holdings(page, analysis, _):
     page.text(0.07, 1 - 0.9 / A4[1], "模擬持股：目前比例與下次調整", fontsize=15, fontweight="bold", va="center")
     steps = [report.next_step(row) for row in status.holdings.itertuples()]
     charts.draw_simulation(_block(page, 1.2, 9.0), 9.0, status.holdings, steps)
-    _notes(page, 10.4, report.simulation_notes(status))
+    _notes(page, 10.4, report.simulation_notes(status) + report.change_note(analysis.signal))
 
 
 def _sources(page, analysis, _):
@@ -198,7 +182,7 @@ def _track_record(page, analysis, _):
 
 
 DRAW = {  # 順序和 report.DOCUMENTS 的頁名相同
-    report.HOLDING: (_return, _comparison, _portfolio, _simulated_holdings, _sources),
+    report.HOLDING: (_return, _portfolio, _simulated_holdings, _sources),
     report.HEDGE: (_advice, _score, _track_record),
 }
 

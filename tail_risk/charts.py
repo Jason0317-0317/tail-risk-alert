@@ -211,19 +211,22 @@ def draw_simulation(figure, height: float, holdings: pd.DataFrame, steps: list[s
             )
 
 
-def draw_return(figure, height: float, net: pd.Series, figures: list[tuple[str, str]], period: str) -> None:
-    """只畫投資組合自己：上面是累計報酬率，下面是每日報酬率（滿 40 天改成每週，滿 120 天改成每月）。
+def draw_return(figure, height: float, history: pd.DataFrame, figures, period: str, title: str) -> None:
+    """上面是重點數字，中間是和對照比較的累計報酬率，下面是 30 檔每日的報酬率（滿 40 天改成每週，滿 120 天改成每月）。
 
-    net 是每日收盤淨值，起點為 1。橫軸用交易日的順序，兩張圖的日期上下對齊。
+    history 是每日收盤淨值，起點為 1，第一欄是我們的 30 檔，其餘是對照。
+    figures 每項是（名稱, 30 檔的數字, 對照的同一項）。橫軸用交易日的順序，兩張圖的日期上下對齊。
     """
+    net = history.iloc[:, 0]
     _title(figure, height, "30 檔投資組合的報酬率", period, 0.2)
-    for x, (name, value) in zip((0.04, 0.36, 0.58, 0.78), figures):
+    for x, (name, value, against) in zip((0.04, 0.32, 0.48, 0.64, 0.80), figures):
         first = x == 0.04
-        figure.text(x, 1 - 1.05 / height, name, fontsize=11, color=MUTED, va="top")
-        figure.text(x, 1 - (1.3 if first else 1.42) / height, value, fontsize=34 if first else 22, fontweight="bold", va="top")
+        figure.text(x, 1 - 1.0 / height, name, fontsize=11, color=MUTED, va="top")
+        figure.text(x, 1 - 1.72 / height, value, fontsize=30 if first else 20, fontweight="bold", va="baseline")
+        figure.text(x, 1 - 1.85 / height, against, fontsize=10, color=MUTED, va="top")
 
     days = np.arange(len(net) + 1)  # 0 是買進的時候
-    total = np.r_[0.0, net.to_numpy() - 1]
+    total = np.vstack([np.zeros(history.shape[1]), history.to_numpy() - 1])
     grain, unit = ("M", "月") if len(net) > 120 else ("W", "週") if len(net) > 40 else ("D", "日")
     moves = period_returns(net, grain)
     ticks = np.arange(len(net), 0, -int(np.ceil(len(net) / 7)))[::-1]  # 等距，最後一天一定有
@@ -234,7 +237,7 @@ def draw_return(figure, height: float, net: pd.Series, figures: list[tuple[str, 
         ax = figure.add_axes((0.09, 1 - bottom / height, 0.80, tall / height))
         ax.grid(axis="y")
         ax.set_xlim(-0.3, len(net) + 0.5)
-        low, high = min(values.min(), 0), max(values.max(), 0)
+        low, high = min(np.nanmin(values), 0), max(np.nanmax(values), 0)
         room = max(high - low, 0.01) * 0.14
         ax.set_ylim(low - room, high + room)
         ax.axhline(0, color=MUTED, lw=1.2, zorder=1)
@@ -244,16 +247,26 @@ def draw_return(figure, height: float, net: pd.Series, figures: list[tuple[str, 
         ax.set_xticks(ticks, dates)
         return ax
 
-    ax = panel(5.35, 2.65, "累計報酬率", total)
-    ax.fill_between(days, total, 0, color=BLUE, alpha=0.12, lw=0)
-    ax.plot(days, total, color=BLUE, lw=2.5)
-    _end_dot(ax, days[-1], total[-1], BLUE)
-    ax.annotate(
-        f"{total[-1]:+.1%}", (days[-1], total[-1]), (10, 0), textcoords="offset points",
-        va="center", fontsize=12, fontweight="bold", annotation_clip=False,
+    ax = panel(5.25, 2.35, title, total)
+    colors, lines = (BLUE, GRAY, MUTED), []
+    ax.fill_between(days, total[:, 0], 0, color=BLUE, alpha=0.10, lw=0)
+    for i in reversed(range(history.shape[1])):  # 對照先畫，我們的在最上面
+        known = ~np.isnan(total[:, i])  # 缺行情的日子直接連過去
+        lines += ax.plot(days[known], total[known, i], color=colors[i], lw=2 if i else 2.5, label=history.columns[i])
+    ends = history.ffill().iloc[-1].to_numpy() - 1
+    low, high = ax.get_ylim()
+    for i, position in reversed(list(enumerate(_spread(ends, 0.09 * (high - low), low, high)))):
+        _end_dot(ax, days[-1], ends[i], colors[i])
+        ax.annotate(
+            f"{ends[i]:+.1%}", (days[-1], position), (10, 0), textcoords="offset points", va="center",
+            fontsize=11, fontweight="normal" if i else "bold", color=MUTED if i else INK, annotation_clip=False,
+        )
+    ax.legend(
+        handles=lines[::-1], loc="center right", bbox_to_anchor=(1.0, 1 + 0.38 / 2.35), ncols=len(lines),
+        frameon=False, fontsize=10, borderaxespad=0, handlelength=1.4, columnspacing=1.4,
     )
 
-    ax = panel(8.3, 1.95, f"每{unit}報酬率（紅漲綠跌）", moves)
+    ax = panel(8.2, 1.9, f"30 檔每{unit}報酬率（紅漲綠跌）", moves)
     spans = pd.Series(np.arange(1, len(net) + 1)).groupby(net.index.to_period(grain))  # 每期占的位置
     x, widths = spans.mean().to_numpy(), 0.62 * spans.size().to_numpy()
     ax.bar(x, moves, width=widths, color=np.where(moves >= 0, UP, DOWN))
@@ -265,30 +278,6 @@ def draw_return(figure, height: float, net: pd.Series, figures: list[tuple[str, 
             f"{moves.iloc[i]:+.{digits}%}", (x[i], moves.iloc[i]), (0, 4 * side), textcoords="offset points",
             ha="center", va="bottom" if side > 0 else "top", fontsize=9.5 if digits else 8,
         )
-
-
-def draw_history(figure, height: float, history: pd.DataFrame, title: str, labels: dict[str, str]) -> None:
-    """模擬績效的每日走勢，起點為 100。第一欄是我們的 30 檔，其餘是對照。"""
-    colors = dict(zip(history.columns, (BLUE, GRAY, MUTED)))
-    start = history.index[0] - pd.Timedelta(days=1)
-    value = 100 * pd.concat([pd.DataFrame(1.0, index=[start], columns=history.columns), history])
-    _title(figure, height, title, "起點 100 元，每日收盤", 0.2)
-    ax = figure.add_axes((0.08, 0.09, 0.67, 0.72))
-    ax.grid(axis="y")
-    ax.set_xlim(value.index[0], value.index[-1])
-    for name in reversed(history.columns):  # 對照先畫，我們的在最上面
-        line = value[name].dropna()
-        ax.plot(line.index, line, color=colors[name], lw=2.5 if colors[name] == BLUE else 2)
-    ends = value.ffill().iloc[-1]
-    for name in reversed(history.columns):
-        _end_dot(ax, value.index[-1], ends[name], colors[name])
-    _end_labels(
-        ax,
-        [(ends[n], f"{labels[n]}\n{ends[n] - 100:+.1f}%", colors[n], colors[n] == BLUE) for n in history],
-        0.165,
-    )
-    ax.xaxis.set_major_locator(mdates.AutoDateLocator(minticks=3, maxticks=6))
-    ax.xaxis.set_major_formatter(mdates.DateFormatter("%m/%d" if len(value) < 200 else "%Y/%m"))
 
 
 def draw_performance(figure, height: float, weekly: pd.DataFrame, labels: dict[str, str]) -> None:

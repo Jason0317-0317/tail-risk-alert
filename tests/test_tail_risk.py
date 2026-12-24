@@ -22,7 +22,7 @@ from tail_risk.score import evaluate, ranking_score
 NOW = pd.Timestamp("2024-06-01 00:17")  # 週六
 CONFIG = load_config()
 FILES = [
-    "holding-2024-05-31.pdf", *(f"holding-{i}.png" for i in range(1, 6)),
+    "holding-2024-05-31.pdf", *(f"holding-{i}.png" for i in range(1, 5)),
     "ml-hedge-2024-05-31.pdf", *(f"ml-hedge-{i}.png" for i in range(1, 4)),
 ]
 LINKS = {name: f"https://e.com/{name}" for name in FILES}
@@ -755,7 +755,7 @@ def test_mail_shows_every_page_without_opening_links(result):
     html = report.render_html(result, {name: f"cid:{name}" for name in FILES})
     assert all(f'src="cid:{name}"' in html for name in FILES if name.endswith(".png"))
     # 兩份各自成段，先單純持有、再 ML 模型對沖，而且都寫出評分與附件檔名
-    assert html.index("<h2>單純持有（不對沖）") < html.index("holding-5.png") < html.index("<h2>ML 模型對沖") < html.index("ml-hedge-1.png")
+    assert html.index("<h2>單純持有（不對沖）") < html.index("holding-4.png") < html.index("<h2>ML 模型對沖") < html.index("ml-hedge-1.png")
     assert "模型評分：現行模型" in html and all(f"附件 {name}" in html for name in documents)
 
 
@@ -831,6 +831,9 @@ def test_changes_appear_in_the_report(result):
     assert rows[0][:3] == ("股0 S0", "新進", "—")
     assert len(rows) == 9 and rows[-1][0] == "另有 4 檔"
     assert "持股異動" in report.render_text(result._replace(signal=moved))
+    note = "".join(report.change_note(moved))
+    assert "和 2024-05-13 相比" in note and "新進 股0；" in note and "11 檔權重有變" in note
+    assert report.change_note(replace(moved, changes=None)) == report.change_note(replace(moved, changes=moved.changes.iloc[:0])) == []
     assert build_files(CONFIG, result._replace(signal=moved))
 
 
@@ -963,7 +966,7 @@ def test_rolling_portfolio_is_compared_with_the_index(result):
     target = weights("2024-05-31", A=0.5, C=0.5)
     before = simulation.status(log, target, prices, config, friday)
     assert before.history["滾動調整"].tolist() == pytest.approx([0.99] * 5) and before.adjusted == 0
-    assert "調整過 0 次" in report.history_notes(before)[0]
+    assert "調整過 0 次" in report.portfolio_notes(before)[0]
 
     log = simulation.update(log, target, prices, config, end)
     status = simulation.status(log, target, prices, config, end)
@@ -973,13 +976,14 @@ def test_rolling_portfolio_is_compared_with_the_index(result):
     summary = simulation.history_summary(status.history)
     assert summary.loc["滾動調整", "drawdown"] == pytest.approx(0.99 * 0.99 - 1)
     assert list(status.history) == ["滾動調整", "加權指數"]  # 只和加權指數比
-    assert report.history_title(status) == "30 檔滾動調整 -2.0%，比加權指數少賺 12.0 個百分點"
+    assert report.history_title(status) == "累計報酬率：比加權指數少賺 12.0 個百分點"
     assert [row[0] for row in report.history_rows(status)] == ["30 檔滾動調整", "加權指數"]
-    assert status.adjusted == 1 and "調整過 1 次" in report.history_notes(status)[0]
+    assert status.adjusted == 1 and "調整過 1 次" in report.portfolio_notes(status)[0]
 
-    # 投資組合自己的報酬率：累計、本週、最大回檔、最差單日
+    # 每個數字旁邊都有加權指數的同一項
     assert report.portfolio_figures(status) == [
-        ("累計報酬率", "-2.0%"), ("本週報酬率", "-1.0%"), ("最大回檔", "-2.0%"), ("最差單日", "-1.0%"),
+        ("累計報酬率", "-2.0%", "加權指數 +10.0%"), ("本週報酬率", "-1.0%", "加權指數 +0.0%"),
+        ("最大回檔", "-2.0%", "加權指數 0.0%"), ("最差單日", "-1.0%", "加權指數 +0.0%"),
     ]
     assert simulation.period_returns(status.history["滾動調整"], "W").tolist() == pytest.approx([-0.01, -0.01])
     html = report.render_html(result._replace(simulated=status), LINKS)
@@ -990,7 +994,7 @@ def test_rolling_portfolio_is_compared_with_the_index(result):
     without = simulation.status(log, target, prices, config, end)
     assert without.history is None and without.value == pytest.approx(status.value)
     assert report.NO_HISTORY in report.render_holdings(None, without)
-    assert report.portfolio_figures(without) == [("累計報酬率", "-2.0%")]
+    assert report.portfolio_figures(without) == [("累計報酬率", "-2.0%", "")]
     assert list(build_files(CONFIG, result._replace(simulated=without))) == FILES
 
 
@@ -1039,14 +1043,14 @@ def test_rebuilt_past_joins_the_recorded_simulation(result):
     assert status.value == pytest.approx(0.99 * 1.2 * 0.99 * 1.25)
     assert (status.start, status.recorded) == (pd.Timestamp("2024-06-03"), pd.Timestamp("2024-06-17"))
     assert log["value"].iloc[0] == pytest.approx(0.99)  # 原本的紀錄不變
-    text = "".join(report.portfolio_notes(status) + report.history_notes(status))
-    assert "2024-06-17 起是每週實際記錄" in text and "之前只計入官網查得到歷史持股" in text
+    text = "".join(report.portfolio_notes(status))
+    assert "2024-06-17 起是每週實際記錄" in text and "更早只有官網查得到的" in text
 
     # 跨年時改列今年以來；橫跨一年多時下圖改畫每月
     days = pd.bdate_range("2023-06-01", "2024-06-21")
     long = pd.DataFrame({name: np.linspace(1, 1.5, len(days)) for name in status.history}, index=days)
     grown = status._replace(history=long, start=days[0])
-    assert [name for name, _ in report.portfolio_figures(grown)] == ["累計報酬率", "今年以來", "本週報酬率", "最大回檔"]
+    assert [name for name, *_ in report.portfolio_figures(grown)] == ["累計報酬率", "今年以來", "本週報酬率", "最大回檔", "最差單日"]
     assert "今年以來" in report.portfolio_headline(grown) and "回檔" not in report.portfolio_headline(grown)
     assert list(build_files(CONFIG, result._replace(simulated=grown))) == FILES
 
@@ -1077,8 +1081,9 @@ def test_simulation_and_sources_appear_in_the_report(result):
     assert "27 檔主動 ETF（27 檔直接讀官網）" in report.source_title(sources)
     text = report.render_holdings(sources, status)
     assert "A A：目前 50.0%｜目標 30.0%｜-20.0%" in text and "C C：目前 10.0%｜目標 0.0%｜賣出" in text
-    long = pd.Series(np.linspace(1, 1.3, 300), index=pd.bdate_range("2024-01-01", periods=300))
-    pdf.charts.draw_return(pdf.plt.figure(), 8.6, long, report.portfolio_figures(status), "")  # 滿 40 天改畫每週
+    long = pd.DataFrame({"甲": np.linspace(1, 1.3, 60), "乙": 1.0}, index=pd.bdate_range("2024-01-01", periods=60))
+    long.iloc[5, 1] = np.nan  # 滿 40 天改畫每週；對照缺一天也要畫得出來
+    pdf.charts.draw_return(pdf.plt.figure(), 8.6, long, report.portfolio_figures(status), "", "")
     pdf.plt.close("all")
     assert "50.0%" in text and "40／10" in text
     assert "萬" not in text and "股數" not in text  # 只用比例表示
