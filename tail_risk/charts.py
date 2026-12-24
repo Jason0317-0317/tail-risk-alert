@@ -263,7 +263,7 @@ def draw_return(figure, height: float, net: pd.Series, figures: list[tuple[str, 
         side = 1 if moves.iloc[i] >= 0 else -1
         ax.annotate(
             f"{moves.iloc[i]:+.{digits}%}", (x[i], moves.iloc[i]), (0, 4 * side), textcoords="offset points",
-            ha="center", va="bottom" if side > 0 else "top", fontsize=9.5,
+            ha="center", va="bottom" if side > 0 else "top", fontsize=9.5 if digits else 8,
         )
 
 
