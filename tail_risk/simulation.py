@@ -20,12 +20,12 @@ class Status(NamedTuple):
     day: pd.Timestamp  # 收盤價的日期
     value: float  # 目前淨值，起點為 1，含息並已扣成本
     cost: float  # 累計交易成本，占淨值的比例
-    first_cost: float  # 其中第一次買進的成本，也是單純持有的成本
+    first_cost: float  # 其中第一次買進的成本，也是買進不動的成本
     holdings: pd.DataFrame  # ticker, name, weight, target, change（上次調整後漲跌）, step（下次調整）
     history: pd.DataFrame | None  # 每日淨值，起點為 1，每欄一種做法；缺行情時為 None
 
 
-SIMULATED, HOLD = "每週調整", "單純持有"
+SIMULATED, HOLD = "每週調整", "買進不動"
 
 
 def empty() -> pd.DataFrame:
@@ -117,7 +117,7 @@ def update(log, basket, prices, config, until: pd.Timestamp) -> pd.DataFrame:
 
 
 def history(log, prices, days, benchmarks: dict[str, str]) -> pd.DataFrame:
-    """每日收盤淨值。單純持有是第一天買進後完全不調整，買進成本相同。"""
+    """每日收盤淨值。買進不動是第一天買進後完全不調整，買進成本相同。"""
     start = log["date"].min()
     first, days = log[log["date"] == start], days[days >= start]
 

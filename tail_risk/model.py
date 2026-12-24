@@ -5,7 +5,6 @@ import numpy as np
 import pandas as pd
 from sklearn.ensemble import HistGradientBoostingClassifier
 from sklearn.linear_model import LogisticRegression
-from sklearn.metrics import brier_score_loss, roc_auc_score
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 
@@ -78,16 +77,3 @@ def walk_forward(
     if not results:
         raise ValueError("歷史資料不足，無法進行樣本外驗證")
     return pd.concat(results, ignore_index=True)
-
-
-def evaluate(oos: pd.DataFrame) -> dict[str, float]:
-    y = oos["target"]
-    both = y.nunique() == 2
-    return {
-        "observations": len(oos),
-        "events": int(y.sum()),
-        "auc": roc_auc_score(y, oos["probability"]) if both else np.nan,
-        "auc_vol_only": roc_auc_score(y, oos["vol_vs_normal"]) if both else np.nan,
-        "brier_skill": 1
-        - brier_score_loss(y, oos["probability"]) / brier_score_loss(y, oos["base_rate"]),
-    }

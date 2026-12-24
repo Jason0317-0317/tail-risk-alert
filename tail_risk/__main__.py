@@ -12,7 +12,8 @@ from .config import Config, load_config
 from .data import download_prices, fill_index, fill_stock
 from .features import MARKET_TICKERS, build_panel, market_features
 from .hedge import contracts, hedge_fraction, performance, simulate
-from .model import CURRENT, MARKET, evaluate, new_model, predict_week, walk_forward
+from .model import CURRENT, MARKET, new_model, predict_week, walk_forward
+from .score import evaluate
 
 
 class Analysis(NamedTuple):
@@ -78,10 +79,13 @@ def update_simulation(config: Config, saved, basket, prices, now: pd.Timestamp):
 
 
 def build_files(config: Config, analysis: Analysis) -> dict[str, bytes]:
-    """PDF 週報，以及每一頁的圖片。"""
-    document, pages = pdf.build(analysis, config.full_hedge_multiple)
-    files = {f"tail-risk-{analysis.signal.week.date()}.pdf": document}
-    return files | {f"page-{i}.png": page for i, page in enumerate(pages, 1)}
+    """單純持有與 ML 對沖兩份 PDF，以及每一頁的圖片。"""
+    files = {}
+    for document in report.DOCUMENTS:
+        content, pages = pdf.build(document, analysis, config.full_hedge_multiple)
+        files[f"{document.slug}-{analysis.signal.week.date()}.pdf"] = content
+        files |= {f"{document.slug}-{i}.png": page for i, page in enumerate(pages, 1)}
+    return files
 
 
 def analyse(
@@ -136,7 +140,7 @@ def analyse(
     return Analysis(
         signal=signal,
         performance=performance(returns, config.tail_quantile),
-        stats={name: evaluate(rows) for name, rows in oos.items()},
+        stats={name: evaluate(rows, config.full_hedge_multiple) for name, rows in oos.items()},
         period=f"{returns.index[0].date()}～{returns.index[-1].date()}",
         index_level=float(index["Close"][: weeks[-1]].iloc[-1]),
         holdings=holdings,
@@ -179,14 +183,13 @@ def main():
             new_etfs=None if listing.stocks is None and not unseen else unseen,
         ),
     )
-    signal, table, stats, period = analysis[:4]
+    signal = analysis.signal
     # 農曆年台股可能連休超過一週，超過兩週才視為資料異常
     if (now - signal.week).days > 14:
         raise RuntimeError(f"行情過舊，最新只到 {signal.week.date()}")
 
     title = report.subject(signal)
-    text = report.render_text(signal, table, stats, period, analysis.log)
-    print(f"# {title}\n\n{text}\n{report.render_holdings(sources, simulated)}")
+    print(f"# {title}\n\n{report.render_text(analysis)}\n{report.render_holdings(sources, simulated)}")
     files = build_files(config, analysis)
     if args.save:
         args.save.mkdir(parents=True, exist_ok=True)
@@ -207,10 +210,8 @@ def main():
     # 三項信箱設定都沒填時改用 GitHub Issue；只填一部分則視為設定錯誤，由 mailer 報錯
     if len(mailer.missing_settings()) == len(mailer.REQUIRED) and github_issue.available():
         folder = str(signal.week.date())
-        download, *pages = github_issue.upload(files, folder).values()
-        online = github_issue.publish_page(f"{folder}/{next(iter(files))}")
-        body = report.render_markdown(signal, pages, online, download, simulated)
-        url = github_issue.send(title, body)
+        links = github_issue.upload(files, folder)
+        url = github_issue.send(title, report.render_markdown(analysis, links, github_issue.publish_page(folder)))
         print(f"已建立 Issue，由 GitHub 寄出通知：{url}")
         return
 
@@ -222,12 +223,12 @@ def main():
             name: contracts(value, signal.forecasts[name].fraction, analysis.index_level, config.contract_multiplier)
             for name in signal.forecasts
         }
-        signal = replace(signal, contracts=counts)
-        files = build_files(config, analysis._replace(signal=signal))
+        analysis = analysis._replace(signal=replace(signal, contracts=counts))
+        files = build_files(config, analysis)
     mailer.send(
         title,
-        report.render_text(signal, table, stats, period, analysis.log),
-        report.render_html(signal, [f"cid:{name}" for name in files if name.endswith(".png")], simulated),
+        report.render_text(analysis),
+        report.render_html(analysis, {name: f"cid:{name}" for name in files}),
         files,
     )
     print("已寄出通知信")

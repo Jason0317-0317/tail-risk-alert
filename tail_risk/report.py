@@ -1,5 +1,6 @@
 from dataclasses import dataclass
 from html import escape
+from typing import NamedTuple
 
 import pandas as pd
 
@@ -15,10 +16,22 @@ LABELS = {
     "constant": "固定對沖（同現行對沖量）",
 }
 MODELS = {"current": "現行模型", "new": "新模型"}
+
+
+class Document(NamedTuple):
+    slug: str  # 檔名開頭
+    title: str
+    pages: tuple[str, ...]
+
+
+HOLDING = Document(
+    "holding", "單純持有（不對沖）",
+    ("投資組合報酬率", "績效比較", "投資組合", "模擬持股", "投信資料"),
+)
+HEDGE = Document("ml-hedge", "ML 模型對沖", ("對沖建議", "模型評分", "追蹤與回測"))
+DOCUMENTS = (HOLDING, HEDGE)
+
 OBSERVING = "兩個模型並列觀察中，還沒決定採用哪一個。"
-SPLIT = 2022  # 新模型的資料與設定只用這一年以前挑選，之後才拿來驗證
-
-
 NO_NEW = "本週抓不到完整的國際市場資料，新模型沒有預測。"
 STALE = "持股資料停在 {}，可能是連續假期或自動抓取失敗。"
 
@@ -107,8 +120,6 @@ def notes(signal: Signal) -> list[str]:
     ]
     if "new" not in signal.forecasts:
         items.insert(0, NO_NEW)
-    if signal.basket_stale:
-        items.insert(0, STALE.format(signal.basket_as_of.date()))
     return items
 
 
@@ -191,7 +202,8 @@ def new_etf_note(signal: Signal) -> str:
 
 def source_notes(signal: Signal, sources: pd.DataFrame | None) -> list[str]:
     if sources is None:
-        return [f"本週抓不到完整的最新持股，沿用 {signal.basket_as_of.date()} 的組合。", new_etf_note(signal)]
+        stale = [STALE.format(signal.basket_as_of.date())] if signal.basket_stale else []
+        return [f"本週抓不到完整的最新持股，沿用 {signal.basket_as_of.date()} 的組合。", *stale, new_etf_note(signal)]
     return [
         new_etf_note(signal),
         origin_note(sources),
@@ -234,7 +246,7 @@ def portfolio_period(status) -> str:
 
 def portfolio_notes(status) -> list[str]:
     return [
-        "這一頁只有模擬持股的 30 檔本身，不含大盤、其他 ETF 或期貨對沖。和其他做法的比較在第 4 頁。",
+        "這一頁只有模擬持股的 30 檔本身，不含大盤、其他 ETF 或期貨對沖。和其他做法的比較在下一頁。",
         "報酬率含股利，已扣手續費與交易稅，並依照每週調整後的實際比例計算。",
         f"模擬從 {status.start.date()} 開始。不往前回推，因為用現在的名單去算過去，會變成事後挑選贏家。",
     ]
@@ -261,13 +273,13 @@ def history_title(status) -> str:
         return f"30 檔持股 {total[SIMULATED]:+.1%}，還沒開始調整"
     gap = 100 * (total[SIMULATED] - total[HOLD])
     if abs(gap) < 0.05:
-        return "每週調整和單純持有的報酬相同"
-    return f"每週調整比單純持有{'多賺' if gap > 0 else '少賺'} {abs(gap):.1f} 個百分點"
+        return "每週調整和買進不動的報酬相同"
+    return f"每週調整比買進不動{'多賺' if gap > 0 else '少賺'} {abs(gap):.1f} 個百分點"
 
 
 def history_notes(status) -> list[str]:
     notes = [
-        f"兩種做法都在 {status.start.date()} 開盤買進同樣的 30 檔。每週調整會跟著投信換股，單純持有則買進後完全不動。",
+        f"兩種做法都在 {status.start.date()} 開盤買進同樣的 30 檔。每週調整會跟著投信換股，買進不動則完全不調整。",
         "起始的 30 檔來自當時的 14 檔市值型 ETF；2026-12-23 起選股範圍擴大為 27 檔主動 ETF。",
         f"價格到 {status.day.date()} 收盤，報酬含息。30 檔已扣手續費與交易稅，都不含期貨對沖。",
     ]
@@ -292,25 +304,61 @@ def performance_rows(performance: pd.DataFrame) -> list[tuple[str, ...]]:
     ]
 
 
-def split_rows(weekly: pd.DataFrame) -> tuple[tuple[str, ...], list[tuple[str, ...]]]:
-    """分段夏普值。新模型在 SPLIT 以前沒有優勢，只看全期會誤導。"""
-    names = [name for name in ("none", *MODELS) if name in weekly]
-    periods = {f"{SPLIT - 1} 年以前": weekly[: str(SPLIT - 1)], f"{SPLIT} 年以後": weekly[str(SPLIT) :]}
-    rows = [
-        (label, *(f"{part[name].mean() / part[name].std() * 52**0.5:.2f}" for name in names))
-        for label, part in periods.items()
-        if len(part) > 52
-    ]
-    return ("夏普值分段", *(LABELS[name] for name in names)), rows
+def score_headline(stats) -> str:
+    scores = "、".join(f"{MODELS[name]} {_points(value['auc'][0])}" for name, value in stats.items())
+    return f"模型評分：{scores}"
 
 
-def quality(stats, period) -> str:
-    aucs = "、".join(f"{MODELS[name]} {value['auc']:.2f}" for name, value in stats.items())
+def _points(value: float) -> str:
+    return "無法評分" if pd.isna(value) else f"{100 * value:.0f} 分"
+
+
+def score_period(stats, period: str) -> str:
     first = stats["current"]
-    return (
-        f"樣本外期間 {period}，尾部事件 {first['events']} 次。"
-        f"AUC：{aucs}、只看波動率 {first['auc_vol_only']:.2f}（亂猜為 0.5）。"
-    )
+    return f"滿分 100，亂猜是 50 分　|　{period} 共 {first['observations']} 週、{first['events']} 次大跌"
+
+
+def score_table(stats) -> tuple[tuple[str, ...], list[tuple[str, ...]]]:
+    def row(label, text):
+        return (label, *(text(value) for value in stats.values()))
+
+    def strong(field):  # 空單過半的那些週
+        return lambda s: "沒有發生過" if not s["levels"]["weeks"].iloc[-1] else f"{s['levels'][field].iloc[-1]:.0%}"
+
+    return ("項目", *(MODELS[name] for name in stats)), [
+        row("大跌前已經有空單", lambda s: f"{s['events']} 次中 {s['caught']} 次"),
+        row("大跌那週的平均空單", lambda s: f"{s['hedge_fell']:.0%}"),
+        row("平常週的平均空單", lambda s: f"{s['hedge_calm']:.0%}"),
+        row("空單過半時，模型預測的大跌機率", strong("predicted")),
+        row("空單過半時，實際的大跌機率", strong("actual")),
+    ]
+
+
+def score_notes(stats) -> list[str]:
+    items = [
+        "評分是隨機挑一個大跌週和一個平常週，模型把大跌週評得比較危險的機率。"
+        "60 多分偏弱、70 多分中等、80 分以上良好。",
+        "大跌指加權指數的週報酬落在當時歷史最差的 5%。每次預測都只用當時已知的資料。",
+    ]
+    if len(stats) > 1:
+        ranges = [value["auc"] for value in stats.values()]
+        if max(low for _, low, _ in ranges) <= min(high for *_, high in ranges):
+            items.append("兩個模型的誤差範圍重疊，還不能確定哪一個比較好。大跌次數很少，所以誤差很大。")
+        items.append("新模型的設定是看過歷史資料後挑選的，分數可能偏高，要以下一頁的實際追蹤為準。")
+    for name, value in stats.items():
+        strong = value["levels"].iloc[-1]
+        if strong["weeks"] >= 20 and strong["predicted"] > 1.5 * strong["actual"]:
+            items.append(
+                f"{MODELS[name]}容易高估風險：空單過半時預測 {strong['predicted']:.0%} 會大跌，"
+                f"實際只有 {strong['actual']:.0%}。"
+            )
+    return items
+
+
+def backtest_notes(period: str) -> list[str]:
+    return [
+        f"回測期間 {period}。新模型是從四種做法中選出最好的，所以回測偏樂觀，要以實際追蹤為準。",
+    ]
 
 
 TRACK_HEADERS = ("預測週", "現行空單", "新模型空單", "隔週實際", "現行對沖後", "新模型對沖後")
@@ -354,17 +402,21 @@ def _lines(header, rows) -> list[str]:
     return [f"- {label}：" + "｜".join(f"{h} {v}" for h, v in zip(header[1:], values)) for label, *values in rows]
 
 
-def render_text(signal: Signal, performance, stats, period, log) -> str:
+def render_text(analysis) -> str:
+    signal, stats = analysis.signal, analysis.stats
     lines = [OBSERVING, ""] if "new" in signal.forecasts else [NO_NEW, ""]
+    if signal.basket_stale:
+        lines += [STALE.format(signal.basket_as_of.date()), ""]
     if signal.new_etfs:
         lines += [new_etf_note(signal), ""]
     lines += _lines(("項目", *(MODELS[name] for name in signal.forecasts)), summary_rows(signal))
     lines += ["", week_summary(signal)]
+    lines += ["", score_headline(stats), score_period(stats, analysis.period), *_lines(*score_table(stats))]
     lines += ["", "本週最弱個股", *[f"- {item}" for item in _weakest(signal)]]
     if rows := change_rows(signal):
         lines += ["", "持股異動", *["- " + " ".join(row) for row in rows]]
-    lines += ["", "實際追蹤", tracking_summary(log, stats), *_lines(TRACK_HEADERS, tracking_rows(log))]
-    lines += ["", "回測比較", quality(stats, period), *_lines(HEADERS, performance_rows(performance))]
+    lines += ["", "實際追蹤", tracking_summary(analysis.log, stats), *_lines(TRACK_HEADERS, tracking_rows(analysis.log))]
+    lines += ["", "回測比較", *_lines(HEADERS, performance_rows(analysis.performance))]
     lines += ["", *[f"* {note}" for note in notes(signal)]]
     return "\n".join(lines) + "\n"
 
@@ -388,10 +440,7 @@ def _headline(signal: Signal) -> str:
         f"{MODELS[name]}：{action(f)}，空單 {f.fraction:.0%}（尾部機率 {f.probability:.1%}，平常的 {f.multiple:.1f} 倍）"
         for name, f in signal.forecasts.items()
     )
-    text += "。" + (OBSERVING if "new" in signal.forecasts else NO_NEW)
-    if signal.basket_stale:
-        text += STALE.format(signal.basket_as_of.date())
-    return text
+    return text + "。" + (OBSERVING if "new" in signal.forecasts else NO_NEW)
 
 
 def portfolio_headline(status) -> str:
@@ -399,32 +448,53 @@ def portfolio_headline(status) -> str:
     return f"30 檔投資組合：{figures}（{portfolio_period(status)}）。"
 
 
-PAGES = ("摘要", "投資組合報酬率", "投資組合", "績效比較", "模擬持股", "投信資料", "細節", "模型比較")
+def _leads(analysis) -> dict[str, list[str]]:
+    """每份 PDF 的重點文字。"""
+    signal, simulated = analysis.signal, analysis.simulated
+    holding = [NO_SIMULATION if simulated is None else portfolio_headline(simulated)]
+    if signal.basket_stale:
+        holding.append(STALE.format(signal.basket_as_of.date()))
+    if signal.new_etfs:
+        holding.append(new_etf_note(signal))
+    hedge = [_headline(signal), f"{score_headline(analysis.stats)}（滿分 100，亂猜是 50 分）。"]
+    if signal.contracts is not None:
+        hedge.append("約當放空：" + "、".join(f"{MODELS[m]} {n} 口" for m, n in signal.contracts.items()) + "。")
+    return {HOLDING.slug: holding, HEDGE.slug: hedge}
 
 
-def render_markdown(signal: Signal, images: list[str], online: str | None, download: str, simulated=None) -> str:
-    """GitHub Issue 的內文：PDF 連結在最上面，接著直接顯示週報每一頁。"""
-    pages = "\n\n".join(f"![週報第 {i} 頁：{name}]({url})" for i, (name, url) in enumerate(zip(PAGES, images), 1))
-    link = f"### [開啟 PDF 週報]({online})" if online else f"[下載 PDF 存檔]({download})"
-    returns = "" if simulated is None else f"**{portfolio_headline(simulated)}**\n\n"
-    found = f"**{new_etf_note(signal)}**\n\n" if signal.new_etfs else ""
-    return f"**{_headline(signal)}**\n\n{returns}{found}{link}\n\n{pages}\n"
+def _pdf(document: Document, links: dict[str, str]) -> str:
+    return next(name for name in links if name.startswith(document.slug) and name.endswith(".pdf"))
 
 
-def render_html(signal: Signal, images: list[str], simulated=None) -> str:
-    """自有信箱寄出的內文，PDF 另外以附件夾帶。"""
-    contracts = (
-        ""
-        if signal.contracts is None
-        else "<p>約當放空：" + "、".join(f"{MODELS[m]} {n} 口" for m, n in signal.contracts.items()) + "。</p>"
-    )
-    returns = "" if simulated is None else f"<p><b>{escape(portfolio_headline(simulated))}</b></p>"
-    found = f"<p><b>{escape(new_etf_note(signal))}</b></p>" if signal.new_etfs else ""
-    pages = "".join(
-        f'<p><img src="{escape(url)}" alt="週報：{name}" width="720" style="max-width:100%;height:auto"></p>'
-        for name, url in zip(PAGES, images)
-    )
-    return (
-        '<div style="font-family:sans-serif;font-size:14px;line-height:1.5">'
-        f"<p><b>{escape(_headline(signal))}</b></p>{contracts}{returns}{found}{pages}</div>"
-    )
+def _images(document: Document, links: dict[str, str]) -> list[tuple[str, str]]:
+    return [(name, links[f"{document.slug}-{i}.png"]) for i, name in enumerate(document.pages, 1)]
+
+
+def render_markdown(analysis, links: dict[str, str], online: str | None) -> str:
+    """GitHub Issue 的內文：兩份 PDF 的重點與連結在最上面，接著直接顯示每一頁。
+
+    links 是每個檔案的下載網址；online 是可以直接開啟 PDF 的資料夾網址，沒有時改用下載連結。
+    """
+    top, pages = [], []
+    for document in DOCUMENTS:
+        name = _pdf(document, links)
+        link = f"[開啟 PDF]({online}/{name})" if online else f"[下載 PDF]({links[name]})"
+        top.append(f"### {document.title}　{link}")
+        top += _leads(analysis)[document.slug]
+        pages.append(f"## {document.title}")
+        pages += [f"![{document.title}：{page}]({url})" for page, url in _images(document, links)]
+    return "\n\n".join([*top, *pages]) + "\n"
+
+
+def render_html(analysis, links: dict[str, str]) -> str:
+    """自有信箱寄出的內文，兩份 PDF 另外以附件夾帶。links 是每個檔案的 cid 網址。"""
+    top, pages = [], []
+    for document in DOCUMENTS:
+        top.append(f"<h3>{document.title}<br><small>附件 {_pdf(document, links)}</small></h3>")
+        top += [f"<p>{escape(text)}</p>" for text in _leads(analysis)[document.slug]]
+        pages.append(f"<h2>{document.title}</h2>")
+        pages += [
+            f'<p><img src="{escape(url)}" alt="{page}" width="720" style="max-width:100%;height:auto"></p>'
+            for page, url in _images(document, links)
+        ]
+    return f'<div style="font-family:sans-serif;font-size:14px;line-height:1.5">{"".join([*top, *pages])}</div>'

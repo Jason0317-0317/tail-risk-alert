@@ -103,7 +103,8 @@ def draw_risk(figure, signal, headlines, summary: str, history: pd.DataFrame, fu
         figure.text(
             x + 0.025, 0.755,
             f"下週尾部機率 {forecast.probability:.1%}，平常的 {forecast.multiple:.1f} 倍\n"
-            f"上週空單 {forecast.previous_fraction:.0%}",
+            f"上週空單 {forecast.previous_fraction:.0%}"
+            + (f"，本週約當 {signal.contracts[name]} 口" if signal.contracts else ""),
             fontsize=10.5, color=MUTED, va="top", linespacing=1.5,
         )
     figure.text(0.04, 0.610, summary, fontsize=10.5, color=INK, va="top")
@@ -127,23 +128,23 @@ def draw_risk(figure, signal, headlines, summary: str, history: pd.DataFrame, fu
     _month_axis(ax)
 
 
-def draw_portfolio(figure, height: float, holdings: pd.DataFrame, as_of, quantile: float) -> None:
-    """每檔一列：左邊是權重，右邊是本週漲跌。"""
+def draw_portfolio(figure, height: float, holdings: pd.DataFrame, as_of, week, quantile: float) -> None:
+    """每檔一列：左邊是權重，右邊是 week（週五）那一週的漲跌。"""
     rows = holdings.sort_values("weight", ascending=False, ignore_index=True)
     count = len(rows)
     y = np.arange(count)
     traded = rows["weekly_return"].dropna()
     _title(
         figure, height,
-        f"投資組合：本週 {(traded > 0).sum()} 檔上漲、{(traded < 0).sum()} 檔下跌",
+        f"投資組合：{week:%m/%d} 當週 {(traded > 0).sum()} 檔上漲、{(traded < 0).sum()} 檔下跌",
         f"前 {count} 大共識組合，權重資料日 {pd.Timestamp(as_of).date()}　|　紅漲綠跌　|　"
-        f"▲ 本週屬該股歷史最差 {quantile:.0%}",
+        f"▲ 屬該股歷史最差 {quantile:.0%}",
         0.22,
     )
     bottom, plot = 0.12 / height, 1 - 1.4 / height
     weight_ax = figure.add_axes((0.25, bottom, 0.25, plot))
     return_ax = figure.add_axes((0.60, bottom, 0.34, plot))
-    for ax, name in ((weight_ax, "權重"), (return_ax, "本週漲跌")):
+    for ax, name in ((weight_ax, "權重"), (return_ax, f"{week:%m/%d} 當週漲跌")):
         ax.set_ylim(count - 0.5, -0.5)
         ax.set_xticks([])
         ax.spines["bottom"].set_visible(False)
@@ -273,7 +274,7 @@ def draw_history(figure, height: float, history: pd.DataFrame, title: str, label
     ax = figure.add_axes((0.08, 0.09, 0.67, 0.72))
     ax.grid(axis="y")
     ax.set_xlim(value.index[0], value.index[-1])
-    # 對照先畫；單純持有畫粗一點墊在下面，兩條線重疊時都看得到
+    # 對照先畫；買進不動畫粗一點墊在下面，兩條線重疊時都看得到
     for name in reversed(history.columns):
         line = value[name].dropna()
         ax.plot(line.index, line, color=colors[name], lw=5 if colors[name] == ORANGE else 2)
@@ -283,7 +284,7 @@ def draw_history(figure, height: float, history: pd.DataFrame, title: str, label
     _end_labels(
         ax,
         [(ends[n], f"{labels[n]}\n{ends[n] - 100:+.1f}%", colors[n], colors[n] in (BLUE, ORANGE)) for n in history],
-        0.13,
+        0.165,
     )
     ax.xaxis.set_major_locator(mdates.AutoDateLocator(minticks=3, maxticks=6))
     ax.xaxis.set_major_formatter(mdates.DateFormatter("%m/%d" if len(value) < 200 else "%Y/%m"))
@@ -315,3 +316,53 @@ def draw_performance(figure, height: float, weekly: pd.DataFrame, labels: dict[s
         0.17,
     )
     _month_axis(ax)
+
+
+def draw_scores(figure, height: float, title: str, subtitle: str, scores: dict[str, tuple]) -> None:
+    """每個模型一列：圓點是評分，橫條是誤差範圍。scores 的值是（名稱, (分數, 下限, 上限)）。"""
+    _title(figure, height, title, subtitle, 0.2)
+    ax = figure.add_axes((0.17, 0.13, 0.60, 0.50))
+    ax.grid(axis="x")
+    ax.set_xlim(40, 100)
+    ax.set_ylim(len(scores) - 0.5, -0.5)
+    ax.set_xticks(range(40, 101, 10))
+    ax.set_yticks(range(len(scores)), [label for label, _ in scores.values()], color=INK, fontsize=11)
+    ax.axvline(50, color=MUTED, lw=1.5, ls=(0, (6, 4)), zorder=1)
+    ax.annotate("亂猜 50 分", (50, 1), (0, 5), xycoords=("data", "axes fraction"), textcoords="offset points",
+                ha="center", fontsize=9.5, color=MUTED)
+    for y, (name, (_, values)) in enumerate(scores.items()):
+        if pd.isna(values[0]):
+            continue
+        score, low, high = (100 * value for value in values)
+        ax.plot([max(low, 40), high], [y, y], color=COLORS[name], lw=7, alpha=0.28)
+        _end_dot(ax, score, y, COLORS[name])
+        ax.text(1.03, y, f"{score:.0f} 分", transform=ax.get_yaxis_transform(), va="center", fontsize=13, fontweight="bold")
+        ax.text(1.17, y, f"（{low:.0f}～{high:.0f}）", transform=ax.get_yaxis_transform(), va="center", fontsize=10, color=MUTED)
+
+
+def draw_levels(figure, height: float, levels: dict[str, pd.DataFrame], labels: dict[str, str]) -> None:
+    """依模型建議的空單大小分組，畫出隔週實際大跌的比例。levels 是 score.evaluate 的 levels。"""
+    first = next(iter(levels.values()))
+    average = first["falls"].sum() / first["weeks"].sum()
+    _title(figure, height, "模型建議的空單越大，隔週真的越常大跌嗎？", "隔週實際大跌的比例，依模型當時建議的空單分組", 0.1)
+    ax = figure.add_axes((0.08, 0.10, 0.80, 0.58))
+    ax.grid(axis="y")
+    top = max(table["actual"].max() for table in levels.values())
+    ax.set_ylim(0, max(top, average, 0.01) * 1.35)
+    ax.yaxis.set_major_locator(matplotlib.ticker.MaxNLocator(4))
+    ax.yaxis.set_major_formatter(matplotlib.ticker.FuncFormatter(lambda v, _: f"{100 * v:.3g}%"))
+    ax.set_xlim(-0.6, len(first) - 0.4)
+    ax.set_xticks(range(len(first)), first.index, color=INK, fontsize=11)
+    ax.axhline(average, color=MUTED, lw=1.5, ls=(0, (6, 4)), zorder=1)
+    ax.annotate(f"平均 {average:.1%}", (1, average), (6, 0), xycoords=ax.get_yaxis_transform(),
+                textcoords="offset points", va="center", fontsize=9.5, color=MUTED, annotation_clip=False)
+    width = 0.36
+    for i, (name, table) in enumerate(levels.items()):
+        x = np.arange(len(table)) + (i - (len(levels) - 1) / 2) * (width + 0.02)
+        ax.bar(x, table["actual"].fillna(0), width=width, color=COLORS[name], label=labels[name])
+        for left, row in zip(x, table.itertuples()):
+            text = f"{row.actual:.1%}\n{row.falls} / {row.weeks} 週" if row.weeks else "沒有發生過"
+            ax.annotate(text, (left, 0 if not row.weeks else row.actual), (0, 4), textcoords="offset points",
+                        ha="center", va="bottom", fontsize=9.5, linespacing=1.3,
+                        bbox={"facecolor": "white", "edgecolor": "none", "pad": 0.5})
+    ax.legend(loc="upper left", bbox_to_anchor=(-0.01, 1.22), frameon=False, ncols=2, fontsize=10.5, handlelength=0.9, handleheight=0.9)

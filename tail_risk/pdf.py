@@ -1,4 +1,4 @@
-"""把整份週報排成 A4 PDF，每個主題一頁，頁名見 report.PAGES。"""
+"""把週報排成兩份 A4 PDF，每個主題一頁，頁名見 report.DOCUMENTS。"""
 
 import io
 import re
@@ -14,11 +14,11 @@ MARGIN = 0.28
 FOOTER = "僅供研究參考，不構成投資建議"
 
 
-def _page(week, number: int):
+def _page(document, week, number: int):
     figure = plt.figure(figsize=A4)
-    figure.text(0.07, 0.965, f"尾部風險週報　{week}", fontsize=10.5, color=charts.MUTED, va="center")
+    figure.text(0.07, 0.965, f"{document.title}　{week}", fontsize=10.5, color=charts.MUTED, va="center")
     figure.text(0.07, 0.03, FOOTER, fontsize=9, color=charts.MUTED, va="center")
-    figure.text(0.93, 0.03, f"{number} / {len(report.PAGES)}", fontsize=9, color=charts.MUTED, va="center", ha="right")
+    figure.text(0.93, 0.03, f"{number} / {len(document.pages)}", fontsize=9, color=charts.MUTED, va="center", ha="right")
     return figure
 
 
@@ -79,120 +79,142 @@ def _notes(page, y: float, notes: list[str]) -> float:
     return y
 
 
-def _save(document, page) -> bytes:
-    """把一頁寫進 PDF，並回傳同一頁的 PNG。"""
-    document.savefig(page)
-    image = io.BytesIO()
-    page.savefig(image, format="png", dpi=150, facecolor="white")
-    plt.close(page)
-    return image.getvalue()
+def _title(page, text: str) -> None:
+    page.text(0.07, 1 - 1.1 / A4[1], text, fontsize=14, fontweight="bold", va="center")
 
 
-def build(analysis, full_multiple: float) -> tuple[bytes, list[bytes]]:
-    """回傳 PDF 與每一頁的 PNG；很多手機打不開 GitHub 上的 PDF，信中直接顯示圖片。"""
+def _missing_simulation(page, status, need_history=True) -> bool:
+    """缺少行情時只寫說明，回傳這一頁是否不用再畫。"""
+    if status is None:
+        _notes(page, 1.1, [report.NO_SIMULATION])
+    elif need_history and status.history is None:
+        _notes(page, 1.1, [report.NO_HISTORY])
+    else:
+        return False
+    return True
+
+
+# ---- 單純持有 ----
+
+def _return(page, analysis, _):
+    status = analysis.simulated
+    if _missing_simulation(page, status):
+        return
+    charts.draw_return(
+        _block(page, 0.75, 8.6), 8.6, status.history[report.SIMULATED],
+        report.portfolio_figures(status), report.portfolio_period(status),
+    )
+    _notes(page, 9.7, report.portfolio_notes(status))
+
+
+def _comparison(page, analysis, _):
+    status = analysis.simulated
+    if _missing_simulation(page, status):
+        return
+    labels = {name: report.history_label(name) for name in status.history}
+    charts.draw_history(_block(page, 0.75, 4.1), 4.1, status.history, report.history_title(status), labels)
+    bottom = _table(
+        page, 5.1, "績效比較", report.HISTORY_HEADERS, report.history_rows(status),
+        (0.28, 0.17, 0.18, 0.17, 0.20), right=(1, 2, 3, 4),
+    )
+    bottom = _notes(page, bottom + 0.05, report.history_notes(status))
     signal = analysis.signal
-    week = signal.week.date()
+    if rows := report.change_rows(signal, limit=6):
+        title = f"持股異動（和 {signal.previous_as_of.date()} 相比）"
+        _table(page, bottom + 0.2, title, report.CHANGE_HEADERS, rows, (0.34, 0.20, 0.23, 0.23))
+
+
+def _portfolio(page, analysis, _):
+    signal = analysis.signal
+    charts.draw_portfolio(
+        _block(page, 0.75, 10.3), 10.3, analysis.holdings, signal.basket_as_of,
+        signal.week, signal.quantile,
+    )
+
+
+def _simulated_holdings(page, analysis, _):
+    status = analysis.simulated
+    if _missing_simulation(page, status, need_history=False):
+        return
+    page.text(0.07, 1 - 0.9 / A4[1], "模擬持股：目前比例與下次調整", fontsize=15, fontweight="bold", va="center")
+    steps = [report.next_step(row) for row in status.holdings.itertuples()]
+    charts.draw_simulation(_block(page, 1.2, 9.0), 9.0, status.holdings, steps)
+    _notes(page, 10.4, report.simulation_notes(status))
+
+
+def _sources(page, analysis, _):
+    sources, bottom = analysis.sources, 1.4
+    widths, right = (0.225, 0.075, 0.18, 0.12, 0.12, 0.11, 0.17), (3, 4, 5, 6)
+    if rows := report.source_rows(sources):
+        bottom = _table(page, 1.0, report.source_title(sources), report.SOURCE_HEADERS, rows, widths, 0.275, 10, right)
+    else:
+        _title(page, report.source_title(sources))
+    _notes(page, bottom + 0.05, report.source_notes(analysis.signal, sources))
+
+
+# ---- ML 模型對沖 ----
+
+def _advice(page, analysis, full_multiple):
+    signal = analysis.signal
+    headlines = {
+        name: (label, report.action(signal.forecasts[name]) if name in signal.forecasts else "")
+        for name, label in report.MODELS.items()
+    }
+    charts.draw_risk(
+        _block(page, 0.75, 5.5), signal, headlines, report.week_summary(signal),
+        analysis.risk_history, full_multiple,
+    )
+    charts.draw_performance(_block(page, 6.4, 4.6), 4.6, analysis.weekly, report.LABELS)
+
+
+def _score(page, analysis, _):
+    stats = analysis.stats
+    labels = {name: report.MODELS[name] for name in stats}
+    charts.draw_scores(
+        _block(page, 0.75, 2.75), 2.75, report.score_headline(stats),
+        report.score_period(stats, analysis.period),
+        {name: (labels[name], value["auc"]) for name, value in stats.items()}
+        | {"none": ("只看波動率", stats["current"]["auc_vol_only"])},
+    )
+    charts.draw_levels(_block(page, 3.55, 3.0), 3.0, {name: value["levels"] for name, value in stats.items()}, labels)
+    header, rows = report.score_table(stats)
+    bottom = _table(page, 6.85, "評分細項", header, rows, (0.46, 0.27, 0.27), right=(1, 2))
+    _notes(page, bottom + 0.05, report.score_notes(stats))
+
+
+def _track_record(page, analysis, _):
+    log, bottom, title = analysis.log, 1.1, "實際追蹤：先記預測，隔週補上真實結果"
+    if rows := report.tracking_rows(log):
+        bottom = _table(page, bottom, title, report.TRACK_HEADERS, rows, (0.17, 0.14, 0.16, 0.20, 0.16, 0.17))
+    else:
+        _title(page, title)
+        bottom += 0.3
+    bottom = _notes(page, bottom + 0.1, [report.tracking_summary(log, analysis.stats)])
+    bottom = _table(
+        page, bottom + 0.3, "回測比較", report.HEADERS,
+        report.performance_rows(analysis.performance), (0.33, 0.10, 0.18, 0.13, 0.13, 0.13),
+    )
+    _notes(page, bottom + 0.1, [*report.backtest_notes(analysis.period), *report.notes(analysis.signal)])
+
+
+DRAW = {  # 順序和 report.DOCUMENTS 的頁名相同
+    report.HOLDING: (_return, _comparison, _portfolio, _simulated_holdings, _sources),
+    report.HEDGE: (_advice, _score, _track_record),
+}
+
+
+def build(document, analysis, full_multiple: float) -> tuple[bytes, list[bytes]]:
+    """回傳一份 PDF 與每一頁的 PNG；很多手機打不開 GitHub 上的 PDF，信中直接顯示圖片。"""
+    week = analysis.signal.week.date()
     buffer, images = io.BytesIO(), []
-    with plt.rc_context(charts.STYLE), PdfPages(buffer) as document:
-        page = _page(week, 1)
-        headlines = {
-            name: (label, report.action(signal.forecasts[name]) if name in signal.forecasts else "")
-            for name, label in report.MODELS.items()
-        }
-        charts.draw_risk(
-            _block(page, 0.75, 5.5), signal, headlines, report.week_summary(signal),
-            analysis.risk_history, full_multiple,
-        )
-        charts.draw_performance(_block(page, 6.4, 4.6), 4.6, analysis.weekly, report.LABELS)
-        images.append(_save(document, page))
-
-        simulated = analysis.simulated
-        page = _page(week, 2)
-        if simulated is None or simulated.history is None:
-            _notes(page, 1.1, [report.NO_SIMULATION if simulated is None else report.NO_HISTORY])
-        else:
-            charts.draw_return(
-                _block(page, 0.75, 8.6), 8.6, simulated.history[report.SIMULATED],
-                report.portfolio_figures(simulated), report.portfolio_period(simulated),
-            )
-            _notes(page, 9.7, report.portfolio_notes(simulated))
-        images.append(_save(document, page))
-
-        page = _page(week, 3)
-        charts.draw_portfolio(
-            _block(page, 0.75, 10.3), 10.3, analysis.holdings, signal.basket_as_of, signal.quantile
-        )
-        images.append(_save(document, page))
-
-        page = _page(week, 4)
-        if simulated is None or simulated.history is None:
-            _notes(page, 1.1, [report.NO_SIMULATION if simulated is None else report.NO_HISTORY])
-        else:
-            labels = {name: report.history_label(name) for name in simulated.history}
-            charts.draw_history(_block(page, 0.75, 5.2), 5.2, simulated.history, report.history_title(simulated), labels)
-            bottom = _table(
-                page, 6.6, "績效比較", report.HISTORY_HEADERS, report.history_rows(simulated),
-                (0.28, 0.17, 0.18, 0.17, 0.20), right=(1, 2, 3, 4),
-            )
-            _notes(page, bottom + 0.1, report.history_notes(simulated))
-        images.append(_save(document, page))
-
-        page = _page(week, 5)
-        if simulated is None:
-            _notes(page, 1.1, [report.NO_SIMULATION])
-        else:
-            page.text(0.07, 1 - 0.9 / A4[1], "模擬持股：目前比例與下次調整", fontsize=15, fontweight="bold", va="center")
-            steps = [report.next_step(row) for row in simulated.holdings.itertuples()]
-            charts.draw_simulation(_block(page, 1.2, 9.0), 9.0, simulated.holdings, steps)
-            _notes(page, 10.4, report.simulation_notes(simulated))
-        images.append(_save(document, page))
-
-        page = _page(week, 6)
-        sources, bottom = analysis.sources, 1.4
-        widths, right = (0.225, 0.075, 0.18, 0.12, 0.12, 0.11, 0.17), (3, 4, 5, 6)
-        if rows := report.source_rows(sources):
-            bottom = _table(page, 1.0, report.source_title(sources), report.SOURCE_HEADERS, rows, widths, 0.275, 10, right)
-        else:
-            page.text(0.07, 1 - 1.1 / A4[1], report.source_title(sources), fontsize=14, fontweight="bold", va="center")
-        _notes(page, bottom + 0.05, report.source_notes(signal, sources))
-        images.append(_save(document, page))
-
-        page = _page(week, 7)
-        header = ("項目", *(report.MODELS[name] for name in signal.forecasts))
-        bottom = _table(page, 1.1, "對沖細節", header, report.summary_rows(signal), (0.22, 0.39, 0.39))
-        if rows := report.change_rows(signal):
-            title = f"持股異動（和 {signal.previous_as_of.date()} 相比）"
-            bottom = _table(page, bottom + 0.3, title, report.CHANGE_HEADERS, rows, (0.34, 0.20, 0.23, 0.23))
-        _notes(page, bottom + 0.1, report.notes(signal))
-        images.append(_save(document, page))
-
-        page = _page(week, 8)
-        log = analysis.log
-        bottom = 1.1
-        if rows := report.tracking_rows(log):
-            bottom = _table(
-                page, bottom, "實際追蹤：先記預測，隔週補上真實結果", report.TRACK_HEADERS, rows,
-                (0.17, 0.14, 0.16, 0.20, 0.16, 0.17),
-            )
-        else:
-            page.text(0.07, 1 - bottom / A4[1], "實際追蹤：先記預測，隔週補上真實結果", fontsize=14, fontweight="bold", va="center")
-            bottom += 0.3
-        bottom = _notes(page, bottom + 0.1, [report.tracking_summary(log, analysis.stats)])
-        bottom = _table(
-            page, bottom + 0.3, "回測比較", report.HEADERS,
-            report.performance_rows(analysis.performance), (0.33, 0.10, 0.18, 0.13, 0.13, 0.13),
-        )
-        header, rows = report.split_rows(analysis.weekly)
-        if rows:
-            bottom = _table(page, bottom + 0.3, "分段比較", header, rows, (0.25, 0.25, 0.25, 0.25))
-        _notes(
-            page, bottom + 0.1,
-            [
-                report.quality(analysis.stats, analysis.period),
-                "新模型的資料與設定，是先前以 30 檔組合為對象，從四種做法中選出最好的，"
-                "所以回測會偏樂觀，要以上方的實際追蹤為準。",
-            ],
-        )
-        images.append(_save(document, page))
-        document.infodict()["Title"] = f"尾部風險週報 {week}"
+    with plt.rc_context(charts.STYLE), PdfPages(buffer) as output:
+        for number, draw in enumerate(DRAW[document], 1):
+            page = _page(document, week, number)
+            draw(page, analysis, full_multiple)
+            output.savefig(page)
+            image = io.BytesIO()
+            page.savefig(image, format="png", dpi=150, facecolor="white")
+            plt.close(page)
+            images.append(image.getvalue())
+        output.infodict()["Title"] = f"{document.title} {week}"
     return buffer.getvalue(), images

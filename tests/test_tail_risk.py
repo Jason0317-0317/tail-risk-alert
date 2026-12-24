@@ -17,9 +17,15 @@ from tail_risk.config import load_config
 from tail_risk.data import clean, fill_index, fill_stock
 from tail_risk.features import FEATURES, MARKET_TICKERS, market_features, weekly_frame
 from tail_risk.hedge import contracts, hedge_fraction, performance, simulate
+from tail_risk.score import evaluate, ranking_score
 
 NOW = pd.Timestamp("2024-06-01 00:17")  # 週六
 CONFIG = load_config()
+FILES = [
+    "holding-2024-05-31.pdf", *(f"holding-{i}.png" for i in range(1, 6)),
+    "ml-hedge-2024-05-31.pdf", *(f"ml-hedge-{i}.png" for i in range(1, 4)),
+]
+LINKS = {name: f"https://e.com/{name}" for name in FILES}
 
 
 @pytest.fixture(scope="module")
@@ -242,12 +248,13 @@ def test_new_taiwan_etf_is_announced(result, monkeypatch):
     assert not set(CONFIG.etfs) & set(CONFIG.skipped_etfs)
 
     signal = replace(result.signal, new_etfs=found)
+    found_new = result._replace(signal=signal)
     for text in (
-        report.render_html(signal, []), report.render_markdown(signal, [], None, "https://e.com"),
-        report.render_text(signal, *result[1:4], result.log), "".join(report.source_notes(signal, None)),
+        report.render_html(found_new, LINKS), report.render_markdown(found_new, LINKS, None),
+        report.render_text(found_new), "".join(report.source_notes(signal, None)),
     ):
         assert "N1 主動甲、N3 主動丙" in text
-    assert "新掛牌" not in report.render_html(result.signal, [])
+    assert "新掛牌" not in report.render_html(result, LINKS)
     assert "沒有檢查" in report.new_etf_note(result.signal)
     assert "本週沒有新掛牌" in report.new_etf_note(replace(signal, new_etfs=[]))
 
@@ -373,8 +380,8 @@ def test_current_model_still_runs_without_market_data(world, without_new, monkey
     assert "新模型本週沒有預測" in capsys.readouterr().out
     signal = without_new.signal
     assert list(signal.forecasts) == ["current"] and "新模型" not in report.subject(signal)
-    assert report.NO_NEW in report.render_text(signal, *without_new[1:4], without_new.log)
-    assert len(build_files(CONFIG, without_new)) == 9
+    assert report.NO_NEW in report.render_text(without_new)
+    assert list(build_files(CONFIG, without_new)) == FILES
 
 
 def test_new_data_does_not_change_the_current_model(result, without_new):
@@ -424,7 +431,7 @@ def test_full_analysis(result, market):
     for forecast in signal.forecasts.values():
         assert 0 < forecast.probability < 1 and 0 <= forecast.fraction <= 1
     assert not signal.basket_stale
-    assert stats["current"]["events"] > 10 and stats["current"]["auc"] > 0.55
+    assert stats["current"]["events"] > 10 and stats["current"]["auc"][0] > 0.55
     assert table.loc["current", "tail_mean"] > table.loc["none", "tail_mean"]
 
 
@@ -438,7 +445,7 @@ def test_drawdown_counts_loss_from_the_first_week():
 def test_report_covers_opening_and_closing_a_hedge(result):
     from dataclasses import replace
 
-    signal, *rest = result
+    signal = result.signal
     flat = report.Forecast(0.05, 0.05, 0.0, 0.0)
     quiet = replace(signal, forecasts={"current": flat, "new": flat}, event_now=False)
     close_out = replace(quiet, forecasts={"current": flat, "new": replace(flat, previous_fraction=0.5)})
@@ -446,11 +453,13 @@ def test_report_covers_opening_and_closing_a_hedge(result):
     assert not report.should_send(quiet, "alert") and report.should_send(quiet, "always")
     assert report.should_send(close_out, "alert") and report.action(close_out.forecasts["new"]) == "可平掉對沖部位"
     assert report.should_send(opened, "alert") and "現行模型 50%・新模型 0%" in report.subject(opened)
-    text = report.render_text(replace(opened, contracts={"current": 3, "new": 0}), *rest[:3], result.log)
-    assert "放空 3 口" in text
+    text = report.render_html(result._replace(signal=replace(opened, contracts={"current": 3, "new": 0})), LINKS)
+    assert "現行模型 3 口" in text
     # 口數會透露部位大小，沒有設定時不能出現
-    assert "口" not in report.render_text(opened, *rest[:3], result.log)
-    assert any("持股資料停在" in note for note in report.notes(replace(opened, basket_stale=True)))
+    assert "口" not in report.render_text(result._replace(signal=opened))
+    assert "口" not in report.render_html(result._replace(signal=opened), LINKS)
+    stale = result._replace(signal=replace(opened, basket_stale=True))
+    assert "持股資料停在" in report.render_html(stale, LINKS) and "持股資料停在" in report.render_text(stale)
 
 
 def test_mail_is_sent_with_login(monkeypatch):
@@ -597,10 +606,9 @@ def test_report_files_render_in_every_state(result):
     calm = result.risk_history * 0.1
     for case in (result, result._replace(signal=quiet, holdings=halted, risk_history=calm)):
         files = build_files(CONFIG, case)
-        document, *pages = files.values()
-        assert list(files) == ["tail-risk-2024-05-31.pdf", *(f"page-{i}.png" for i in range(1, 9))]
-        assert document.startswith(b"%PDF")
-        assert all(page.startswith(b"\x89PNG") for page in pages)
+        assert list(files) == FILES
+        for name, content in files.items():
+            assert content.startswith(b"%PDF" if name.endswith(".pdf") else b"\x89PNG")
 
 
 def test_risk_history_ends_with_this_weeks_signal(result):
@@ -612,14 +620,73 @@ def test_risk_history_ends_with_this_weeks_signal(result):
 
 
 def test_mail_shows_every_page_without_opening_links(result):
-    pages = [f"https://e.com/{i}.png" for i in (1, 2, 3)]
-    body = report.render_markdown(result.signal, pages, None, "https://e.com/d.pdf")
-    assert all(f"]({url})" in body for url in pages) and "[下載 PDF 存檔](https://e.com/d.pdf)" in body
-    body = report.render_markdown(result.signal, pages, "https://e.com/w.pdf", "https://e.com/d.pdf")
-    assert "[開啟 PDF 週報](https://e.com/w.pdf)" in body and "d.pdf" not in body
-    assert "| --- |" not in body  # 表格都在頁面圖片裡
-    html = report.render_html(result.signal, ["cid:page-1.png"])
-    assert 'src="cid:page-1.png"' in html
+    pictures = [url for name, url in LINKS.items() if name.endswith(".png")]
+    documents = [name for name in LINKS if name.endswith(".pdf")]
+    body = report.render_markdown(result, LINKS, None)
+    assert all(f"]({url})" in body for url in pictures)
+    assert all(f"[下載 PDF](https://e.com/{name})" in body for name in documents)
+    body = report.render_markdown(result, LINKS, "https://pages.example/2024-05-31")
+    assert all(f"[開啟 PDF](https://pages.example/2024-05-31/{name})" in body for name in documents)
+    assert "下載" not in body and "| --- |" not in body  # 表格都在頁面圖片裡
+    html = report.render_html(result, {name: f"cid:{name}" for name in FILES})
+    assert all(f'src="cid:{name}"' in html for name in FILES if name.endswith(".png"))
+    # 兩份各自成段，先單純持有、再 ML 模型對沖，而且都寫出評分與附件檔名
+    assert html.index("<h2>單純持有（不對沖）") < html.index("holding-5.png") < html.index("<h2>ML 模型對沖") < html.index("ml-hedge-1.png")
+    assert "模型評分：現行模型" in html and all(f"附件 {name}" in html for name in documents)
+
+
+def test_each_document_keeps_to_its_own_subject():
+    assert list(pdf.DRAW) == list(report.DOCUMENTS)
+    for document, pages in pdf.DRAW.items():
+        assert len(pages) == len(document.pages)
+
+
+# ---- 模型評分 ----
+
+def predictions(probability, target):
+    return pd.DataFrame({
+        "probability": probability, "target": np.asarray(target, dtype=float),
+        "base_rate": 0.05, "vol_vs_normal": 1.0,
+    })
+
+
+def test_score_matches_sklearn_and_is_repeatable():
+    from sklearn.metrics import roc_auc_score
+
+    random = np.random.default_rng(1)
+    target = random.random(600) < 0.06
+    prediction = (random.random(600) + 0.4 * target).round(2)  # 四捨五入造成同分
+    value, low, high = ranking_score(target, prediction)
+    assert value == pytest.approx(roc_auc_score(target, prediction))
+    assert low < value < high and (value, low, high) == ranking_score(target, prediction)
+    assert ranking_score(target, np.ones(600)) == pytest.approx((0.5, 0.5, 0.5))
+    assert np.isnan(ranking_score(np.zeros(5), np.arange(5.0))).all()  # 沒有大跌就無法評分
+
+
+def test_score_groups_weeks_by_the_advised_hedge():
+    # 平常機率 5%、三倍時完全對沖：5% 不對沖，8% 空單 30%，15% 空單 100%
+    oos = predictions([0.05] * 6 + [0.08] * 2 + [0.15] * 2, [0, 0, 0, 0, 0, 1, 0, 1, 1, 0])
+    stats = evaluate(oos, 3)
+    assert stats["levels"]["weeks"].tolist() == [6, 2, 2] and stats["levels"]["falls"].tolist() == [1, 1, 1]
+    assert (stats["observations"], stats["events"], stats["caught"]) == (10, 3, 2)
+    assert stats["hedge_fell"] == pytest.approx(1.3 / 3) and stats["hedge_calm"] == pytest.approx(1.3 / 7)
+    rows = {row[0]: row[1] for row in report.score_table({"current": stats})[1]}
+    assert rows["大跌前已經有空單"] == "3 次中 2 次"
+    assert rows["空單過半時，模型預測的大跌機率"] == "15%" and rows["空單過半時，實際的大跌機率"] == "50%"
+
+    calm = evaluate(predictions([0.05] * 9 + [0.06], [0] * 9 + [1]), 3)  # 從來沒有空單過半
+    assert report.score_table({"current": calm})[1][-1][1] == "沒有發生過"
+
+
+def test_score_notes_are_candid(result):
+    unsure = {name: value | {"auc": (score, 0.6, 0.8)} for (name, value), score in zip(result.stats.items(), (0.7, 0.75))}
+    assert report.score_headline(unsure) == "模型評分：現行模型 70 分、新模型 75 分"
+    assert "還不能確定哪一個比較好" in "".join(report.score_notes(unsure))
+    clear = unsure | {"new": unsure["new"] | {"auc": (0.9, 0.85, 0.95)}}
+    assert "還不能確定" not in "".join(report.score_notes(clear))
+    levels = pd.DataFrame({"weeks": [500, 100, 40], "falls": [10, 5, 2], "actual": [0.02, 0.05, 0.05], "predicted": [0.02, 0.05, 0.14]})
+    loud = {"current": unsure["current"] | {"levels": levels}}
+    assert "現行模型容易高估風險：空單過半時預測 14% 會大跌，實際只有 5%" in "".join(report.score_notes(loud))
 
 
 def test_wrap_keeps_text_and_never_starts_with_punctuation():
@@ -639,7 +706,7 @@ def test_changes_appear_in_the_report(result):
     rows = report.change_rows(moved)
     assert rows[0][:3] == ("股0 S0", "新進", "—")
     assert len(rows) == 9 and rows[-1][0] == "另有 4 檔"
-    assert "持股異動" in report.render_text(moved, *result[1:4], result.log)
+    assert "持股異動" in report.render_text(result._replace(signal=moved))
     assert build_files(CONFIG, result._replace(signal=moved))
 
 
@@ -687,7 +754,7 @@ def test_tracking_table_fits_and_reports_totals(result):
     shown = report.tracking_rows(log)
     assert len(shown) == 8 and shown[0][2:4] == ("無資料", "等待結果") and shown[1][3] == "-6.0% 大跌"
     assert "已結算 30 週，其中大跌 30 次" in report.tracking_summary(log, result.stats)
-    assert len(build_files(CONFIG, result._replace(log=log))) == 9
+    assert list(build_files(CONFIG, result._replace(log=log))) == FILES
 
 
 # ---- 模擬持股 ----
@@ -771,27 +838,27 @@ def test_buy_and_hold_is_compared_with_weekly_adjustment(result):
     log = simulation.update(simulation.empty(), weights("2024-05-24", A=0.5, B=0.5), prices, config, friday)
     target = weights("2024-05-31", A=0.5, C=0.5)
     before = simulation.status(log, target, prices, config, friday)
-    assert before.history["單純持有"].tolist() == before.history["每週調整"].tolist() == pytest.approx([0.99] * 5)
+    assert before.history["買進不動"].tolist() == before.history["每週調整"].tolist() == pytest.approx([0.99] * 5)
     assert "還沒開始調整" in report.history_title(before) and "完全重疊" in "".join(report.history_notes(before))
 
     log = simulation.update(log, target, prices, config, end)
     status = simulation.status(log, target, prices, config, end)
     last = status.history.iloc[-1]
-    assert last["單純持有"] == pytest.approx(0.99 * 0.75)  # 不調整就一起跌
+    assert last["買進不動"] == pytest.approx(0.99 * 0.75)  # 不調整就一起跌
     assert last["每週調整"] == pytest.approx(status.value) == pytest.approx(0.99 * 0.99)
     assert last["0050"] == pytest.approx(1.1)
     summary = simulation.history_summary(status.history)
-    assert summary.loc["單純持有", "drawdown"] == pytest.approx(0.75 * 0.99 - 1)
-    assert summary.loc["單純持有", "worst_day"] == pytest.approx(-0.25)
-    assert report.history_title(status) == "每週調整比單純持有多賺 23.8 個百分點"
-    assert report.history_rows(status)[1] == ("30 檔單純持有", "-25.8%", "-25.8%", "-25.0%", "1.00%")
+    assert summary.loc["買進不動", "drawdown"] == pytest.approx(0.75 * 0.99 - 1)
+    assert summary.loc["買進不動", "worst_day"] == pytest.approx(-0.25)
+    assert report.history_title(status) == "每週調整比買進不動多賺 23.8 個百分點"
+    assert report.history_rows(status)[1] == ("30 檔買進不動", "-25.8%", "-25.8%", "-25.0%", "1.00%")
 
     # 投資組合自己的報酬率：累計、本週、最大回檔、最差單日
     assert report.portfolio_figures(status) == [
         ("累計報酬率", "-2.0%"), ("本週報酬率", "-1.0%"), ("最大回檔", "-2.0%"), ("最差單日", "-1.0%"),
     ]
     assert simulation.period_returns(status.history["每週調整"], "W").tolist() == pytest.approx([-0.01, -0.01])
-    html = report.render_html(result.signal, ["cid:page-1.png"], status)
+    html = report.render_html(result._replace(simulated=status), LINKS)
     assert "30 檔投資組合：累計報酬率 -2.0%，本週報酬率 -1.0%" in html
 
     # 已賣出的 B 下市、抓不到行情時，只少了走勢圖
@@ -800,7 +867,7 @@ def test_buy_and_hold_is_compared_with_weekly_adjustment(result):
     assert without.history is None and without.value == pytest.approx(status.value)
     assert report.NO_HISTORY in report.render_holdings(None, without)
     assert report.portfolio_figures(without) == [("累計報酬率", "-2.0%")]
-    assert len(build_files(CONFIG, result._replace(simulated=without))) == 9
+    assert list(build_files(CONFIG, result._replace(simulated=without))) == FILES
 
 
 def test_missing_prices_postpone_the_simulation(monkeypatch, capsys):
@@ -834,7 +901,7 @@ def test_simulation_and_sources_appear_in_the_report(result):
     pdf.plt.close("all")
     assert "50.0%" in text and "40／10" in text
     assert "萬" not in text and "股數" not in text  # 只用比例表示
-    assert len(build_files(CONFIG, result._replace(sources=sources, simulated=status))) == 9
+    assert list(build_files(CONFIG, result._replace(sources=sources, simulated=status))) == FILES
 
 
 # ---- 行情 ----
