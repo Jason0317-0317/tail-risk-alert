@@ -48,6 +48,7 @@ class Signal:
     quantile: float
     changes: pd.DataFrame | None = None  # basket.changes 的結果
     previous_as_of: pd.Timestamp | None = None
+    new_etfs: list[str] | None = None  # 新掛牌、還沒決定要不要納入的 ETF；沒查到名單時為 None
     contracts: dict[str, int] | None = None  # 只放進信件，不印到公開的執行紀錄
 
 
@@ -177,10 +178,22 @@ def origin_note(sources: pd.DataFrame) -> str:
     return f"{checked}，都是台灣上市或上櫃的股票，沒有海外標的。"
 
 
+def new_etf_note(signal: Signal) -> str:
+    if signal.new_etfs is None:
+        return "本週抓不到完整的上市櫃名單，沒有檢查是否有新掛牌的 ETF。"
+    if not signal.new_etfs:
+        return "本週沒有新掛牌、還沒納入的台股主動式 ETF。"
+    return (
+        f"發現還沒納入選股的主動式 ETF：{'、'.join(signal.new_etfs)}。"
+        "要加入就把代號寫進 config.yaml 的 etfs，不加入就寫進 skipped_etfs，之後不再提醒。"
+    )
+
+
 def source_notes(signal: Signal, sources: pd.DataFrame | None) -> list[str]:
     if sources is None:
-        return [f"本週抓不到完整的最新持股，沿用 {signal.basket_as_of.date()} 的組合。"]
+        return [f"本週抓不到完整的最新持股，沿用 {signal.basket_as_of.date()} 的組合。", new_etf_note(signal)]
     return [
+        new_etf_note(signal),
         origin_note(sources),
         "同一支股票在各檔 ETF 的市值加總後取前 30 大，按金額比例算出權重，就是模擬持股的目標比例。",
         "市值用官網公布的金額回推收盤價計算。籌碼小宇是第三方網站，用來核對與備援，"
@@ -343,6 +356,8 @@ def _lines(header, rows) -> list[str]:
 
 def render_text(signal: Signal, performance, stats, period, log) -> str:
     lines = [OBSERVING, ""] if "new" in signal.forecasts else [NO_NEW, ""]
+    if signal.new_etfs:
+        lines += [new_etf_note(signal), ""]
     lines += _lines(("項目", *(MODELS[name] for name in signal.forecasts)), summary_rows(signal))
     lines += ["", week_summary(signal)]
     lines += ["", "本週最弱個股", *[f"- {item}" for item in _weakest(signal)]]
@@ -392,7 +407,8 @@ def render_markdown(signal: Signal, images: list[str], online: str | None, downl
     pages = "\n\n".join(f"![週報第 {i} 頁：{name}]({url})" for i, (name, url) in enumerate(zip(PAGES, images), 1))
     link = f"### [開啟 PDF 週報]({online})" if online else f"[下載 PDF 存檔]({download})"
     returns = "" if simulated is None else f"**{portfolio_headline(simulated)}**\n\n"
-    return f"**{_headline(signal)}**\n\n{returns}{link}\n\n{pages}\n"
+    found = f"**{new_etf_note(signal)}**\n\n" if signal.new_etfs else ""
+    return f"**{_headline(signal)}**\n\n{returns}{found}{link}\n\n{pages}\n"
 
 
 def render_html(signal: Signal, images: list[str], simulated=None) -> str:
@@ -403,11 +419,12 @@ def render_html(signal: Signal, images: list[str], simulated=None) -> str:
         else "<p>約當放空：" + "、".join(f"{MODELS[m]} {n} 口" for m, n in signal.contracts.items()) + "。</p>"
     )
     returns = "" if simulated is None else f"<p><b>{escape(portfolio_headline(simulated))}</b></p>"
+    found = f"<p><b>{escape(new_etf_note(signal))}</b></p>" if signal.new_etfs else ""
     pages = "".join(
         f'<p><img src="{escape(url)}" alt="週報：{name}" width="720" style="max-width:100%;height:auto"></p>'
         for name, url in zip(PAGES, images)
     )
     return (
         '<div style="font-family:sans-serif;font-size:14px;line-height:1.5">'
-        f"<p><b>{escape(_headline(signal))}</b></p>{contracts}{returns}{pages}</div>"
+        f"<p><b>{escape(_headline(signal))}</b></p>{contracts}{returns}{found}{pages}</div>"
     )

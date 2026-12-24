@@ -32,13 +32,13 @@ def select(positions: pd.DataFrame, top_n: int, as_of: date) -> pd.DataFrame:
     return top[COLUMNS]
 
 
-def latest_basket(config, saved: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame | None]:
-    """抓最新持股重算組合，回傳 (組合, 各 ETF 的資料來源)。
+def latest_basket(config, saved: pd.DataFrame, stocks=None) -> tuple[pd.DataFrame, pd.DataFrame | None]:
+    """抓最新持股重算組合，回傳 (組合, 各 ETF 的資料來源)。stocks 是台灣上市櫃股票名單。
 
     抓不到或資料異常時沿用上次的組合，來源為 None，週報會標示資料日。
     """
     try:
-        positions, sources = holdings.latest(config.holdings_url, config.etfs)
+        positions, sources = holdings.latest(config.holdings_url, config.etfs, stocks)
         sources["kind"] = sources["etf"].map(config.etfs)
         as_of = sources["day"].min()
         basket = select(positions, config.top_n, as_of)

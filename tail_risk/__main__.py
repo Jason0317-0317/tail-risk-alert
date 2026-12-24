@@ -6,7 +6,7 @@ from typing import NamedTuple
 
 import pandas as pd
 
-from . import github_issue, mailer, pdf, report, simulation, tracking
+from . import github_issue, holdings, listed, mailer, pdf, report, simulation, tracking
 from .basket import changes, latest_basket, load_basket
 from .config import Config, load_config
 from .data import download_prices, fill_index, fill_stock
@@ -155,7 +155,9 @@ def main():
 
     config = load_config(args.config)
     saved = load_basket(config.basket_file)
-    basket, sources = latest_basket(config, saved)
+    listing = listed.load()
+    basket, sources = latest_basket(config, saved, listing.stocks)
+    unseen = holdings.new_etfs(config.holdings_url, listing.etfs, {*config.etfs, *config.skipped_etfs})
     now = pd.Timestamp.now(tz="UTC").tz_localize(None)
     prices = download_prices(
         [*basket["ticker"], config.index_ticker, config.vix_ticker], config.history_start
@@ -173,6 +175,8 @@ def main():
             analysis.signal,
             changes=changes(saved, basket, config.rebalance_band),
             previous_as_of=saved["as_of"].max(),
+            # 名單不完整又沒有發現時，不能說「沒有新 ETF」
+            new_etfs=None if listing.stocks is None and not unseen else unseen,
         ),
     )
     signal, table, stats, period = analysis[:4]

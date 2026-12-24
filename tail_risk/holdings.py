@@ -10,7 +10,7 @@ from datetime import datetime
 
 import pandas as pd
 
-from . import issuers, listed
+from . import issuers
 from .issuers import Fund
 
 OFFICIAL, BACKUP = "投信官網", "籌碼小宇（備援）"
@@ -44,6 +44,29 @@ def parse(text: str, etfs) -> dict[str, Fund]:
         else:
             print(f"{fund['code']} 在籌碼小宇的持股市值是基金規模的 {share:.0%}，不合理，不採用")
     return funds
+
+
+def fund_types(text: str) -> dict[str, str]:
+    """籌碼小宇標示的官方基金類型，例如「主動式國內股票型」。"""
+    data, _ = json.JSONDecoder().raw_decode(text[text.index("{"):])
+    return {fund["code"]: fund["info"]["etype"] for fund in data["etfs"]}
+
+
+def new_etfs(url: str, listed: dict[str, str], known) -> list[str]:
+    """名單中還沒決定要不要納入的主動式 ETF。確定投資海外的不列。"""
+    codes = sorted(set(listed) - set(known))
+    if not codes:
+        return []
+    try:
+        types = fund_types(fetch(url))
+    except Exception as error:  # 查不到類型仍然要提醒，只是註明待確認
+        print(f"查不到新 ETF 的類型：{type(error).__name__}: {str(error)[:120]}")
+        types = {}
+    return [
+        f"{code} {listed[code]}" + ("" if "國內" in types.get(code, "") else "（投資地區待確認）")
+        for code in codes
+        if "國外" not in types.get(code, "")
+    ]
 
 
 def add_values(funds: dict[str, Fund]) -> dict[str, Fund]:
@@ -134,11 +157,11 @@ def domestic(positions: pd.DataFrame, sources: pd.DataFrame, markets: dict[str, 
     return positions[market.notna()].reset_index(drop=True), sources
 
 
-def latest(url: str, etfs):
+def latest(url: str, etfs, stocks: dict[str, str] | None = None):
     try:
         backup = parse(fetch(url), etfs)
     except Exception as error:  # 備援網站的錯誤種類很多，抓不到時只用官網
         print(f"籌碼小宇讀取失敗：{type(error).__name__}: {error}")
         backup = {}
     positions, sources = combine(add_values(issuers.read_all(etfs)), backup, etfs)
-    return domestic(positions, sources, listed.load())
+    return domestic(positions, sources, stocks)

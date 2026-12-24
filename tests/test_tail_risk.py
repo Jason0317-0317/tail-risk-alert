@@ -22,12 +22,6 @@ NOW = pd.Timestamp("2024-06-01 00:17")  # 週六
 CONFIG = load_config()
 
 
-@pytest.fixture(autouse=True)
-def no_official_list(monkeypatch):
-    """測試不連到證交所與櫃買中心，需要名單的測試自己給。"""
-    monkeypatch.setattr(listed, "load", lambda: None)
-
-
 @pytest.fixture(scope="module")
 def market():
     """波動會群聚的假行情：12 檔股票跟著大盤走，高波動期較容易出現尾部事件。"""
@@ -207,14 +201,6 @@ def test_issuer_formats(monkeypatch):
 def test_only_taiwan_listed_stocks_are_kept(monkeypatch, capsys):
     from dataclasses import replace
 
-    monkeypatch.setattr(listed, "FEWEST", 1)
-    twse = '日期,證券代號,證券名稱\n"1151223","00400A","基金"\n"1151223","1111","甲"\n'
-    markets = listed.parse(twse, json.dumps({"tables": [{"data": [["2222", "乙"], ["006201", "基金"]]}]}))
-    assert markets == {"1111": "上市", "2222": "上櫃"}
-    monkeypatch.setattr(listed, "FEWEST", 500)
-    with pytest.raises(ValueError, match="不完整"):
-        listed.parse(twse, '{"tables": []}')
-
     monkeypatch.setattr(basket_module, "find_symbol", lambda code: f"{code}.TWO")
     monkeypatch.setattr(issuers, "read_all", lambda codes: {})
     monkeypatch.setattr(holdings, "fetch", lambda url: site_data())
@@ -222,12 +208,48 @@ def test_only_taiwan_listed_stocks_are_kept(monkeypatch, capsys):
     _, sources = latest_basket(config, saved_basket())
     assert "沒有核對" in report.origin_note(sources)  # 抓不到名單時不排除，但要註明
     everything = holdings.latest("", config.etfs)[0]["ticker"]
-    monkeypatch.setattr(listed, "load", lambda: dict.fromkeys(everything, "上市"))
-    assert "沒有海外標的" in report.origin_note(latest_basket(config, saved_basket())[1])
-    monkeypatch.setattr(listed, "load", lambda: dict.fromkeys(set(everything) - {"1111"}, "上櫃"))
-    basket, sources = latest_basket(config, saved_basket())
+    _, sources = latest_basket(config, saved_basket(), dict.fromkeys(everything, "上市"))
+    assert "沒有海外標的" in report.origin_note(sources)
+    basket, sources = latest_basket(config, saved_basket(), dict.fromkeys(set(everything) - {"1111"}, "上櫃"))
     assert basket["ticker"].tolist() != ["1111.TW"] and sources["foreign"].sum() > 0
     assert "已經排除" in report.origin_note(sources) and "的 1111 不在台灣上市櫃名單" in capsys.readouterr().out
+
+
+def test_official_lists_are_read_and_checked(monkeypatch):
+    twse = '日期,證券代號,證券名稱\n"1","00428A","主動新台股"\n"1","00980D","主動債"\n"1","0050","元大"\n"1","1111","甲"\n'
+    tpex = json.dumps({"tables": [{"data": [["2222", "乙"], ["00411A", "主動海外"], ["006201", "基金"]]}]})
+    answers = {listed.TWSE: twse, listed.TPEX: tpex}
+    monkeypatch.setattr(listed, "_fetch", answers.get)
+    monkeypatch.setattr(listed, "FEWEST", 1)
+    listing = listed.load()
+    assert listing.stocks == {"0050": "上市", "1111": "上市", "2222": "上櫃"}
+    assert listing.etfs == {"00428A": "主動新台股", "00411A": "主動海外"}  # 不含債券型
+    answers[listed.TPEX] = '{"tables": []}'  # 少一份名單就不核對股票，但仍會找新 ETF
+    assert listed.load() == (None, {"00428A": "主動新台股"})
+
+
+def test_new_taiwan_etf_is_announced(result, monkeypatch):
+    from dataclasses import replace
+
+    site = {"etfs": [{"code": c, "info": {"etype": t}} for c, t in (("N1", "主動式國內股票型"), ("N2", "主動式國外股票型"))]}
+    monkeypatch.setattr(holdings, "fetch", lambda url: "x=" + json.dumps(site))
+    seen = {"00981A": "主動統一", "N1": "主動甲", "N2": "主動乙", "N3": "主動丙"}
+    found = holdings.new_etfs("", seen, CONFIG.etfs)
+    assert found == ["N1 主動甲", "N3 主動丙（投資地區待確認）"]  # 海外型不提醒
+    assert holdings.new_etfs("", {"00981A": "主動統一", "00988A": "x"}, {*CONFIG.etfs, *CONFIG.skipped_etfs}) == []
+    monkeypatch.setattr(holdings, "fetch", lambda url: "維護中")
+    assert len(holdings.new_etfs("", seen, CONFIG.etfs)) == 3
+    assert not set(CONFIG.etfs) & set(CONFIG.skipped_etfs)
+
+    signal = replace(result.signal, new_etfs=found)
+    for text in (
+        report.render_html(signal, []), report.render_markdown(signal, [], None, "https://e.com"),
+        report.render_text(signal, *result[1:4], result.log), "".join(report.source_notes(signal, None)),
+    ):
+        assert "N1 主動甲、N3 主動丙" in text
+    assert "新掛牌" not in report.render_html(result.signal, [])
+    assert "沒有檢查" in report.new_etf_note(result.signal)
+    assert "本週沒有新掛牌" in report.new_etf_note(replace(signal, new_etfs=[]))
 
 
 def test_official_list_survives_a_broken_connection(monkeypatch):

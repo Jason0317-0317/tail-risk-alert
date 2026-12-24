@@ -151,7 +151,7 @@ def build(analysis, full_multiple: float) -> tuple[bytes, list[bytes]]:
         sources, bottom = analysis.sources, 1.4
         widths, right = (0.225, 0.075, 0.18, 0.12, 0.12, 0.11, 0.17), (3, 4, 5, 6)
         if rows := report.source_rows(sources):
-            bottom = _table(page, 1.0, report.source_title(sources), report.SOURCE_HEADERS, rows, widths, 0.285, 10, right)
+            bottom = _table(page, 1.0, report.source_title(sources), report.SOURCE_HEADERS, rows, widths, 0.275, 10, right)
         else:
             page.text(0.07, 1 - 1.1 / A4[1], report.source_title(sources), fontsize=14, fontweight="bold", va="center")
         _notes(page, bottom + 0.05, report.source_notes(signal, sources))

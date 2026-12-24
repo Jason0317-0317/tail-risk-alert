@@ -11,6 +11,7 @@ class Config:
     tracking_file: str
     simulation_file: str
     etfs: dict[str, str]  # 代號：類型
+    skipped_etfs: list[str]
     top_n: int
     rebalance_band: float
     basket_max_age_days: int
