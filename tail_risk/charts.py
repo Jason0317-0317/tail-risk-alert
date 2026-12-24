@@ -212,7 +212,7 @@ def draw_simulation(figure, height: float, holdings: pd.DataFrame, steps: list[s
 
 
 def draw_return(figure, height: float, net: pd.Series, figures: list[tuple[str, str]], period: str) -> None:
-    """只畫投資組合自己：上面是累計報酬率，下面是每日（滿 40 天後改成每週）報酬率。
+    """只畫投資組合自己：上面是累計報酬率，下面是每日報酬率（滿 40 天改成每週，滿 120 天改成每月）。
 
     net 是每日收盤淨值，起點為 1。橫軸用交易日的順序，兩張圖的日期上下對齊。
     """
@@ -224,10 +224,10 @@ def draw_return(figure, height: float, net: pd.Series, figures: list[tuple[str, 
 
     days = np.arange(len(net) + 1)  # 0 是買進的時候
     total = np.r_[0.0, net.to_numpy() - 1]
-    weekly = len(net) > 40
-    moves = period_returns(net, "W" if weekly else "D")
+    grain, unit = ("M", "月") if len(net) > 120 else ("W", "週") if len(net) > 40 else ("D", "日")
+    moves = period_returns(net, grain)
     ticks = np.arange(len(net), 0, -int(np.ceil(len(net) / 7)))[::-1]  # 等距，最後一天一定有
-    dates = [f"{net.index[i - 1]:%m/%d}" for i in ticks]
+    dates = [f"{net.index[i - 1]:{'%Y/%m' if grain == 'M' else '%m/%d'}}" for i in ticks]
 
     def panel(bottom, tall, title, values):
         figure.text(0.04, 1 - (bottom - tall - 0.38) / height, title, fontsize=12, fontweight="bold", va="center")
@@ -253,14 +253,16 @@ def draw_return(figure, height: float, net: pd.Series, figures: list[tuple[str, 
         va="center", fontsize=12, fontweight="bold", annotation_clip=False,
     )
 
-    ax = panel(8.3, 1.95, f"每{'週' if weekly else '日'}報酬率（紅漲綠跌）", moves)
-    x = net.index.get_indexer(moves.index) + 1
-    ax.bar(x, moves, width=3.2 if weekly else 0.62, color=np.where(moves >= 0, UP, DOWN))
-    # 天數少時每根都標；多了只標最好與最差
-    for i in range(len(x)) if len(x) <= 15 else {int(np.argmax(moves)), int(np.argmin(moves))}:
+    ax = panel(8.3, 1.95, f"每{unit}報酬率（紅漲綠跌）", moves)
+    spans = pd.Series(np.arange(1, len(net) + 1)).groupby(net.index.to_period(grain))  # 每期占的位置
+    x, widths = spans.mean().to_numpy(), 0.62 * spans.size().to_numpy()
+    ax.bar(x, moves, width=widths, color=np.where(moves >= 0, UP, DOWN))
+    # 根數少時每根都標；多了只標最好與最差
+    digits = 1 if len(x) <= 15 else 0
+    for i in range(len(x)) if len(x) <= 24 else {int(np.argmax(moves)), int(np.argmin(moves))}:
         side = 1 if moves.iloc[i] >= 0 else -1
         ax.annotate(
-            f"{moves.iloc[i]:+.1%}", (x[i], moves.iloc[i]), (0, 4 * side), textcoords="offset points",
+            f"{moves.iloc[i]:+.{digits}%}", (x[i], moves.iloc[i]), (0, 4 * side), textcoords="offset points",
             ha="center", va="bottom" if side > 0 else "top", fontsize=9.5,
         )
 
@@ -274,10 +276,11 @@ def draw_history(figure, height: float, history: pd.DataFrame, title: str, label
     ax = figure.add_axes((0.08, 0.09, 0.67, 0.72))
     ax.grid(axis="y")
     ax.set_xlim(value.index[0], value.index[-1])
-    # 對照先畫；買進不動畫粗一點墊在下面，兩條線重疊時都看得到
+    # 對照先畫；兩種做法重疊時，買進不動畫粗一點墊在下面，兩條線才都看得到
+    same = np.allclose(history.iloc[:, 0], history.iloc[:, 1])
     for name in reversed(history.columns):
         line = value[name].dropna()
-        ax.plot(line.index, line, color=colors[name], lw=5 if colors[name] == ORANGE else 2)
+        ax.plot(line.index, line, color=colors[name], lw=5 if same and colors[name] == ORANGE else 2)
     ends = value.ffill().iloc[-1]
     for name in reversed(history.columns):
         _end_dot(ax, value.index[-1], ends[name], colors[name])

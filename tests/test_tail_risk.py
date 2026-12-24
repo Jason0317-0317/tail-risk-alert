@@ -11,7 +11,7 @@ from tail_risk import github_issue, mailer, model, report, tracking
 from tail_risk import __main__ as program
 from tail_risk.__main__ import analyse, build_files
 from tail_risk import basket as basket_module
-from tail_risk import database, holdings, issuers, listed, pdf, simulation
+from tail_risk import database, holdings, issuers, listed, past, pdf, simulation
 from tail_risk.basket import changes, latest_basket, load_basket, select
 from tail_risk.config import load_config
 from tail_risk.data import clean, fill_index, fill_stock
@@ -992,6 +992,64 @@ def test_buy_and_hold_is_compared_with_weekly_adjustment(result):
     assert report.NO_HISTORY in report.render_holdings(None, without)
     assert report.portfolio_figures(without) == [("累計報酬率", "-2.0%")]
     assert list(build_files(CONFIG, result._replace(simulated=without))) == FILES
+
+
+def test_past_portfolio_only_uses_what_was_published_then():
+    def held(day, etf, **amounts):  # 每股 1 元；權重合計 100
+        return pd.DataFrame(
+            [(pd.Timestamp(day), etf, t, t, a, a, 100 * a / sum(amounts.values()), database.OFFICIAL) for t, a in amounts.items()],
+            columns=["day", "etf", "ticker", "name", "shares", "amount", "weight", "source"],
+        )
+
+    data = pd.concat([
+        held("2024-05-24", "E1", A=9e8, B=1e8), held("2024-05-24", "E2", A=2e8, C=1e8),  # 只有兩檔 ETF，還不開始
+        held("2024-05-29", "E1", A=9e8, B=1e8), held("2024-05-31", "E1", A=1e8, B=5e8),  # 同一週用最後一天
+        held("2024-05-30", "E2", A=1e8, C=2e8), held("2024-05-31", "E3", A=2e8),  # E2 用 5/30 的
+        held("2024-06-07", "E1", C=9e8, B=1e8), held("2024-06-07", "E2", C=2e8), held("2024-06-07", "E3", B=3e8),
+        held("2024-06-07", "E4", A=99e8).assign(source=database.BACKUP),  # 重建只用官網資料
+        held("2024-06-14", "E1", A=9e8), held("2024-06-14", "E2", A=9e8), held("2024-06-14", "E3", A=9e8, B=1),
+    ])
+    chosen = list(past.baskets(data, 2, pd.Timestamp("2024-06-14")))
+    assert [basket["as_of"].iloc[0].date() for basket in chosen] == [date(2024, 5, 31), date(2024, 6, 7)]
+    assert chosen[0].set_index("ticker")["weight"].to_dict() == pytest.approx({"B": 5 / 9, "A": 4 / 9}, abs=1e-6)
+    assert chosen[1].set_index("ticker")["weight"].to_dict() == pytest.approx({"C": 11 / 15, "B": 4 / 15}, abs=1e-6)
+
+    prices = simulated_prices()
+    log = past.rebuild(chosen, prices, CONFIG, pd.Timestamp("2024-06-17"))
+    # 週五公布的持股，下週一才換；6/14 之後沒有新的組合就不再調整
+    assert log["date"].unique().tolist() == [pd.Timestamp("2024-06-03"), pd.Timestamp("2024-06-10")]
+    prices["A"] = prices["A"].loc["2024-06-20":]
+    with pytest.raises(RuntimeError, match="還沒有行情"):
+        past.rebuild([weights("2024-05-31", A=0.4, B=0.3, C=0.3)], prices, CONFIG, pd.Timestamp("2024-06-17"))
+
+
+def test_rebuilt_past_joins_the_recorded_simulation(result):
+    from dataclasses import replace
+
+    prices = simulated_prices()
+    for column in ("Open", "Close"):
+        prices["A"].loc["2024-06-04":, column] = 120.0  # 重建期間漲 20%
+        prices["B"].loc["2024-06-18":, column] = 150.0  # 實際記錄期間漲 50%
+    config = replace(CONFIG, trade_fee=0.01, trade_tax=0.0)
+    before = past.rebuild([weights("2024-05-31", A=1.0)], prices, config, pd.Timestamp("2024-06-17"))
+    log = simulation.update(simulation.empty(), weights("2024-06-14", A=0.5, B=0.5), prices, config, pd.Timestamp("2024-06-17"))
+    whole = simulation.join(before, log, prices, config)
+    status = simulation.status(whole, weights("2024-06-14", A=0.5, B=0.5), prices, config, pd.Timestamp("2024-06-21"), log["date"].min())
+    # 6/17 只換一半：賣 50%、買 50%，成本 1%，不是重新買進全部
+    assert status.value == pytest.approx(0.99 * 1.2 * 0.99 * 1.25)
+    assert (status.start, status.recorded) == (pd.Timestamp("2024-06-03"), pd.Timestamp("2024-06-17"))
+    assert status.history["買進不動"].iloc[-1] == pytest.approx(0.99 * 1.2)
+    assert log["value"].iloc[0] == pytest.approx(0.99)  # 原本的紀錄不變
+    text = "".join(report.portfolio_notes(status) + report.history_notes(status))
+    assert "2024-06-17 起是每週實際記錄" in text and "之前只計入官網查得到歷史持股" in text
+
+    # 跨年時改列今年以來；橫跨一年多時下圖改畫每月
+    days = pd.bdate_range("2023-06-01", "2024-06-21")
+    long = pd.DataFrame({name: np.linspace(1, 1.5, len(days)) for name in status.history}, index=days)
+    grown = status._replace(history=long, start=days[0])
+    assert [name for name, _ in report.portfolio_figures(grown)] == ["累計報酬率", "今年以來", "本週報酬率", "最大回檔"]
+    assert "今年以來" in report.portfolio_headline(grown) and "回檔" not in report.portfolio_headline(grown)
+    assert list(build_files(CONFIG, result._replace(simulated=grown))) == FILES
 
 
 def test_missing_prices_postpone_the_simulation(monkeypatch, capsys):

@@ -232,12 +232,14 @@ def portfolio_figures(status) -> list[tuple[str, str]]:
     if status.history is not None:
         net = status.history[[SIMULATED]]
         row = history_summary(net).loc[SIMULATED]
+        if status.start.year < status.day.year:
+            figures.append(("今年以來", f"{period_returns(net[SIMULATED], 'Y').iloc[-1]:+.1%}"))
         figures += [
             ("本週報酬率", f"{period_returns(net[SIMULATED], 'W').iloc[-1]:+.1%}"),
             ("最大回檔", f"{row.drawdown:.1%}"),
             ("最差單日", f"{row.worst_day:.1%}"),
         ]
-    return figures
+    return figures[:4]
 
 
 def portfolio_period(status) -> str:
@@ -245,10 +247,17 @@ def portfolio_period(status) -> str:
 
 
 def portfolio_notes(status) -> list[str]:
-    return [
+    notes = [
         "這一頁只有模擬持股的 30 檔本身，不含大盤、其他 ETF 或期貨對沖。和其他做法的比較在下一頁。",
         "報酬率含股利，已扣手續費與交易稅，並依照每週調整後的實際比例計算。",
-        f"模擬從 {status.start.date()} 開始。不往前回推，因為用現在的名單去算過去，會變成事後挑選贏家。",
+    ]
+    if status.recorded == status.start:
+        return [*notes, f"模擬從 {status.start.date()} 開始。"]
+    return [
+        *notes,
+        f"{status.recorded.date()} 起是每週實際記錄。之前是重建的：每週都用當時投信已公布的持股選出 30 檔，"
+        "沒有用現在的名單倒推。",
+        f"台股主動式 ETF 在 2025 年 5 月才出現，滿 3 檔後從 {status.start.date()} 算起，更早沒有持股可用。",
     ]
 
 
@@ -280,7 +289,8 @@ def history_title(status) -> str:
 def history_notes(status) -> list[str]:
     notes = [
         f"兩種做法都在 {status.start.date()} 開盤買進同樣的 30 檔。每週調整會跟著投信換股，買進不動則完全不調整。",
-        "起始的 30 檔來自當時的 14 檔市值型 ETF；2026-12-23 起選股範圍擴大為 27 檔主動 ETF。",
+        "選股範圍 2026-12-08 起是 14 檔市值型 ETF，12-23 起擴大為 27 檔主動 ETF。"
+        + ("之前只計入官網查得到歷史持股的 ETF。" if status.recorded > status.start else ""),
         f"價格到 {status.day.date()} 收盤，報酬含息。30 檔已扣手續費與交易稅，都不含期貨對沖。",
     ]
     if status.last_trade == status.start:
@@ -444,7 +454,7 @@ def _headline(signal: Signal) -> str:
 
 
 def portfolio_headline(status) -> str:
-    figures = "，".join(f"{name} {value}" for name, value in portfolio_figures(status)[:2])
+    figures = "，".join(f"{n} {v}" for n, v in portfolio_figures(status) if n not in ("最大回檔", "最差單日"))
     return f"30 檔投資組合：{figures}（{portfolio_period(status)}）。"
 
 

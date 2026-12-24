@@ -23,6 +23,7 @@ class Status(NamedTuple):
     first_cost: float  # 其中第一次買進的成本，也是買進不動的成本
     holdings: pd.DataFrame  # ticker, name, weight, target, change（上次調整後漲跌）, step（下次調整）
     history: pd.DataFrame | None  # 每日淨值，起點為 1，每欄一種做法；缺行情時為 None
+    recorded: pd.Timestamp  # 從這天起是每週實際記錄，之前是用當時的持股重建
 
 
 SIMULATED, HOLD = "每週調整", "買進不動"
@@ -82,6 +83,12 @@ def _adjusts(now: pd.Series, target: pd.Series, band: float) -> pd.Series:
     return ((now - target).abs() > band) | (now == 0) | (target == 0)
 
 
+def _cost(moved: pd.Series, config) -> float:
+    """買進只收手續費，賣出另加證交稅。moved 是每檔比例的變動。"""
+    cost = moved.clip(lower=0).sum() * config.trade_fee
+    return cost - moved.clip(upper=0).sum() * (config.trade_fee + config.trade_tax)
+
+
 def rebalance(log, basket, prices, day, config) -> pd.DataFrame:
     """在 day 開盤時依 basket 調整，回傳加上新比例的紀錄。"""
     value, now = 1.0, pd.Series(dtype=float)
@@ -92,9 +99,7 @@ def rebalance(log, basket, prices, day, config) -> pd.DataFrame:
     target, now = target.reindex(tickers, fill_value=0.0), now.reindex(tickers, fill_value=0.0)
     after = target.where(_adjusts(now, target, config.rebalance_band), now)
     after /= after.sum()  # 沒調整的個股會讓合計不等於 1，全部按比例微調
-    moved = after - now
-    cost = moved.clip(lower=0).sum() * config.trade_fee
-    cost -= moved.clip(upper=0).sum() * (config.trade_fee + config.trade_tax)
+    cost = _cost(after - now, config)
     after = after[after > 0].sort_values(ascending=False)
     added = pd.DataFrame(
         {
@@ -114,6 +119,20 @@ def update(log, basket, prices, config, until: pd.Timestamp) -> pd.DataFrame:
     days = trading_days(basket, prices)
     day = trade_day(log, basket, days[days <= until])
     return log if day is None else rebalance(log, basket, prices, day, config)
+
+
+def join(past: pd.DataFrame, log: pd.DataFrame, prices, config) -> pd.DataFrame:
+    """把 past.py 重建的部分接在實際記錄之前，淨值連續計算。
+
+    實際記錄的第一天原本是全部買進，接起來之後改成從重建的比例換過去，成本也重算。
+    """
+    start = log["date"].min()
+    value, now, _ = _drift(past, prices, start, "Open")
+    first = log[log["date"] == start].set_index("ticker")
+    cost = _cost(first["weight"].sub(now, fill_value=0), config)
+    scale = value * (1 - cost) / first["value"].iloc[0]
+    joined = log.assign(value=log["value"] * scale, cost=log["cost"].mask(log["date"] == start, cost))
+    return pd.concat([past, joined], ignore_index=True)
 
 
 def history(log, prices, days, benchmarks: dict[str, str]) -> pd.DataFrame:
@@ -150,8 +169,11 @@ def period_returns(net: pd.Series, period: str) -> pd.Series:
     return last / last.shift(fill_value=1.0) - 1
 
 
-def status(log, newest: pd.DataFrame, prices, config, until: pd.Timestamp) -> Status:
-    """用最近收盤價計算目前狀態。newest 是最新投信持股算出的組合，作為目標比例。"""
+def status(log, newest: pd.DataFrame, prices, config, until: pd.Timestamp, recorded=None) -> Status:
+    """用最近收盤價計算目前狀態。newest 是最新投信持股算出的組合，作為目標比例。
+
+    log 前面接了重建的部分時（見 join），recorded 是實際記錄開始的日子。
+    """
     days = trading_days(newest, prices)
     day = days[days <= until][-1]
     value, now, change = _drift(log, prices, day, "Close")
@@ -176,4 +198,5 @@ def status(log, newest: pd.DataFrame, prices, config, until: pd.Timestamp) -> St
         history=history(log, prices, days[days <= day], config.benchmarks)
         if set(log["ticker"]) <= set(prices)
         else None,
+        recorded=recorded or log["date"].min(),
     )

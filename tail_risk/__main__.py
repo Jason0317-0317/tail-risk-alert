@@ -75,7 +75,16 @@ def update_simulation(config: Config, saved, basket, prices, now: pd.Timestamp):
     log = simulation.update(log, saved, prices, config, until)
     if log.empty:
         return log, None
-    return log, simulation.status(log, basket, prices, config, until)
+    whole = log
+    past = simulation.load(config.history_file)
+    if not past.empty:
+        begin = str((past["date"].min() - pd.Timedelta(days=10)).date())
+        try:  # 接上重建的部分，要用到當時持有過的個股
+            prices |= download_prices(sorted({*past["ticker"]} - set(prices)), begin, attempts=2)
+            whole = simulation.join(past, log, prices, config)
+        except RuntimeError as error:
+            print(f"投資組合本週只顯示實際記錄的部分：{error}")
+    return log, simulation.status(whole, basket, prices, config, until, log["date"].min())
 
 
 def build_files(config: Config, analysis: Analysis) -> dict[str, bytes]:
