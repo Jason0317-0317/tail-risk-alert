@@ -950,38 +950,38 @@ def test_simulation_status_shows_drift_and_next_step():
     assert steps == {"A": "不動", "B": "賣出", "C": "買進 42.5%"}
 
 
-def test_buy_and_hold_is_compared_with_weekly_adjustment(result):
+def test_rolling_portfolio_is_compared_with_the_index(result):
     from dataclasses import replace
 
     prices = simulated_prices()
     for column in ("Open", "Close"):
         prices["B"].loc["2024-06-04":, column] = 50.0  # B 在 6/3 賣出之後才腰斬
-        prices["0050.TW"].loc["2024-05-31":, column] = 110.0
+        prices[CONFIG.index_ticker].loc["2024-05-31":, column] = 110.0
     config = replace(CONFIG, trade_fee=0.01, trade_tax=0.0)
     friday, end = pd.Timestamp("2024-05-31"), pd.Timestamp("2024-06-07")
     log = simulation.update(simulation.empty(), weights("2024-05-24", A=0.5, B=0.5), prices, config, friday)
     target = weights("2024-05-31", A=0.5, C=0.5)
     before = simulation.status(log, target, prices, config, friday)
-    assert before.history["買進不動"].tolist() == before.history["每週調整"].tolist() == pytest.approx([0.99] * 5)
-    assert "還沒開始調整" in report.history_title(before) and "完全重疊" in "".join(report.history_notes(before))
+    assert before.history["滾動調整"].tolist() == pytest.approx([0.99] * 5) and before.adjusted == 0
+    assert "調整過 0 次" in report.history_notes(before)[0]
 
     log = simulation.update(log, target, prices, config, end)
     status = simulation.status(log, target, prices, config, end)
     last = status.history.iloc[-1]
-    assert last["買進不動"] == pytest.approx(0.99 * 0.75)  # 不調整就一起跌
-    assert last["每週調整"] == pytest.approx(status.value) == pytest.approx(0.99 * 0.99)
-    assert last["0050"] == pytest.approx(1.1)
+    assert last["滾動調整"] == pytest.approx(status.value) == pytest.approx(0.99 * 0.99)
+    assert last["加權指數"] == pytest.approx(1.1)
     summary = simulation.history_summary(status.history)
-    assert summary.loc["買進不動", "drawdown"] == pytest.approx(0.75 * 0.99 - 1)
-    assert summary.loc["買進不動", "worst_day"] == pytest.approx(-0.25)
-    assert report.history_title(status) == "每週調整比買進不動多賺 23.8 個百分點"
-    assert report.history_rows(status)[1] == ("30 檔買進不動", "-25.8%", "-25.8%", "-25.0%", "1.00%")
+    assert summary.loc["滾動調整", "drawdown"] == pytest.approx(0.99 * 0.99 - 1)
+    assert list(status.history) == ["滾動調整", "加權指數"]  # 只和加權指數比
+    assert report.history_title(status) == "30 檔滾動調整 -2.0%，比加權指數少賺 12.0 個百分點"
+    assert [row[0] for row in report.history_rows(status)] == ["30 檔滾動調整", "加權指數"]
+    assert status.adjusted == 1 and "調整過 1 次" in report.history_notes(status)[0]
 
     # 投資組合自己的報酬率：累計、本週、最大回檔、最差單日
     assert report.portfolio_figures(status) == [
         ("累計報酬率", "-2.0%"), ("本週報酬率", "-1.0%"), ("最大回檔", "-2.0%"), ("最差單日", "-1.0%"),
     ]
-    assert simulation.period_returns(status.history["每週調整"], "W").tolist() == pytest.approx([-0.01, -0.01])
+    assert simulation.period_returns(status.history["滾動調整"], "W").tolist() == pytest.approx([-0.01, -0.01])
     html = report.render_html(result._replace(simulated=status), LINKS)
     assert "30 檔投資組合：累計報酬率 -2.0%，本週報酬率 -1.0%" in html
 
@@ -1038,7 +1038,6 @@ def test_rebuilt_past_joins_the_recorded_simulation(result):
     # 6/17 只換一半：賣 50%、買 50%，成本 1%，不是重新買進全部
     assert status.value == pytest.approx(0.99 * 1.2 * 0.99 * 1.25)
     assert (status.start, status.recorded) == (pd.Timestamp("2024-06-03"), pd.Timestamp("2024-06-17"))
-    assert status.history["買進不動"].iloc[-1] == pytest.approx(0.99 * 1.2)
     assert log["value"].iloc[0] == pytest.approx(0.99)  # 原本的紀錄不變
     text = "".join(report.portfolio_notes(status) + report.history_notes(status))
     assert "2024-06-17 起是每週實際記錄" in text and "之前只計入官網查得到歷史持股" in text

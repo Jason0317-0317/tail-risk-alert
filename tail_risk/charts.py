@@ -268,25 +268,23 @@ def draw_return(figure, height: float, net: pd.Series, figures: list[tuple[str, 
 
 
 def draw_history(figure, height: float, history: pd.DataFrame, title: str, labels: dict[str, str]) -> None:
-    """模擬績效的每日走勢，起點為 100。前兩欄是 30 檔的兩種做法，其餘是對照。"""
-    colors = dict(zip(history.columns, (BLUE, ORANGE, GRAY, MUTED)))
+    """模擬績效的每日走勢，起點為 100。第一欄是我們的 30 檔，其餘是對照。"""
+    colors = dict(zip(history.columns, (BLUE, GRAY, MUTED)))
     start = history.index[0] - pd.Timedelta(days=1)
     value = 100 * pd.concat([pd.DataFrame(1.0, index=[start], columns=history.columns), history])
     _title(figure, height, title, "起點 100 元，每日收盤", 0.2)
     ax = figure.add_axes((0.08, 0.09, 0.67, 0.72))
     ax.grid(axis="y")
     ax.set_xlim(value.index[0], value.index[-1])
-    # 對照先畫；兩種做法重疊時，買進不動畫粗一點墊在下面，兩條線才都看得到
-    same = np.allclose(history.iloc[:, 0], history.iloc[:, 1])
-    for name in reversed(history.columns):
+    for name in reversed(history.columns):  # 對照先畫，我們的在最上面
         line = value[name].dropna()
-        ax.plot(line.index, line, color=colors[name], lw=5 if same and colors[name] == ORANGE else 2)
+        ax.plot(line.index, line, color=colors[name], lw=2.5 if colors[name] == BLUE else 2)
     ends = value.ffill().iloc[-1]
     for name in reversed(history.columns):
         _end_dot(ax, value.index[-1], ends[name], colors[name])
     _end_labels(
         ax,
-        [(ends[n], f"{labels[n]}\n{ends[n] - 100:+.1f}%", colors[n], colors[n] in (BLUE, ORANGE)) for n in history],
+        [(ends[n], f"{labels[n]}\n{ends[n] - 100:+.1f}%", colors[n], colors[n] == BLUE) for n in history],
         0.165,
     )
     ax.xaxis.set_major_locator(mdates.AutoDateLocator(minticks=3, maxticks=6))

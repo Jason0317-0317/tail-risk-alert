@@ -6,7 +6,7 @@ import pandas as pd
 
 from .holdings import OFFICIAL
 from .issuers import SOURCES
-from .simulation import HOLD, SIMULATED, history_summary, period_returns
+from .simulation import SIMULATED, history_summary, period_returns
 
 LABELS = {
     "none": "不對沖",
@@ -248,8 +248,8 @@ def portfolio_period(status) -> str:
 
 def portfolio_notes(status) -> list[str]:
     notes = [
-        "這一頁只有模擬持股的 30 檔本身，不含大盤、其他 ETF 或期貨對沖。和其他做法的比較在下一頁。",
-        "報酬率含股利，已扣手續費與交易稅，並依照每週調整後的實際比例計算。",
+        "這一頁只有模擬持股的 30 檔本身，不含大盤、其他 ETF 或期貨對沖。和加權指數的比較在下一頁。",
+        "報酬率含股利，已扣手續費與交易稅，並依照每週滾動調整後的實際比例計算。",
     ]
     if status.recorded == status.start:
         return [*notes, f"模擬從 {status.start.date()} 開始。"]
@@ -261,41 +261,36 @@ def portfolio_notes(status) -> list[str]:
     ]
 
 
-HISTORY_HEADERS = ("做法", "報酬", "最大回檔", "最差單日", "累計交易成本")
+HISTORY_HEADERS = ("項目", "報酬", "最大回檔", "最差單日", "累計交易成本")
 
 
 def history_label(name: str) -> str:
-    return f"30 檔{name}" if name in (SIMULATED, HOLD) else name
+    return f"30 檔{name}" if name == SIMULATED else name
 
 
 def history_rows(status) -> list[tuple[str, ...]]:
-    costs = {SIMULATED: f"{status.cost:.2%}", HOLD: f"{status.first_cost:.2%}"}
     return [
-        (history_label(name), f"{row.total:+.1%}", f"{row.drawdown:.1%}", f"{row.worst_day:.1%}", costs.get(name, "未計"))
+        (history_label(name), f"{row.total:+.1%}", f"{row.drawdown:.1%}", f"{row.worst_day:.1%}", f"{status.cost:.2%}" if name == SIMULATED else "未計")
         for name, row in history_summary(status.history).iterrows()
     ]
 
 
 def history_title(status) -> str:
     total = history_summary(status.history)["total"]
-    if status.last_trade == status.start:
-        return f"30 檔持股 {total[SIMULATED]:+.1%}，還沒開始調整"
-    gap = 100 * (total[SIMULATED] - total[HOLD])
-    if abs(gap) < 0.05:
-        return "每週調整和買進不動的報酬相同"
-    return f"每週調整比買進不動{'多賺' if gap > 0 else '少賺'} {abs(gap):.1f} 個百分點"
+    title = f"30 檔滾動調整 {total[SIMULATED]:+.1%}"
+    against = total.index[1]
+    gap = 100 * (total[SIMULATED] - total[against])
+    return f"{title}，比{against}{'多賺' if gap >= 0 else '少賺'} {abs(gap):.1f} 個百分點"
 
 
 def history_notes(status) -> list[str]:
-    notes = [
-        f"兩種做法都在 {status.start.date()} 開盤買進同樣的 30 檔。每週調整會跟著投信換股，買進不動則完全不調整。",
+    return [
+        f"30 檔從 {status.start.date()} 開始，每週第一個交易日跟著投信持股滾動調整，到目前調整過 {status.adjusted} 次。",
         "選股範圍 2026-12-08 起是 14 檔市值型 ETF，12-23 起擴大為 27 檔主動 ETF。"
         + ("之前只計入官網查得到歷史持股的 ETF。" if status.recorded > status.start else ""),
-        f"價格到 {status.day.date()} 收盤，報酬含息。30 檔已扣手續費與交易稅，都不含期貨對沖。",
+        f"價格到 {status.day.date()} 收盤。30 檔的報酬含股利，已扣手續費與交易稅，不含期貨對沖。",
+        "加權指數不含股利，所以這樣比較對 30 檔稍微有利。",
     ]
-    if status.last_trade == status.start:
-        notes.insert(1, "目前還沒有做過任何調整，所以兩條線完全重疊，第一次調整後才會分開。")
-    return notes
 
 
 def simulation_notes(status) -> list[str]:

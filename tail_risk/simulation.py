@@ -20,13 +20,13 @@ class Status(NamedTuple):
     day: pd.Timestamp  # 收盤價的日期
     value: float  # 目前淨值，起點為 1，含息並已扣成本
     cost: float  # 累計交易成本，占淨值的比例
-    first_cost: float  # 其中第一次買進的成本，也是買進不動的成本
+    adjusted: int  # 第一次買進之後滾動調整過幾次
     holdings: pd.DataFrame  # ticker, name, weight, target, change（上次調整後漲跌）, step（下次調整）
-    history: pd.DataFrame | None  # 每日淨值，起點為 1，每欄一種做法；缺行情時為 None
+    history: pd.DataFrame | None  # 每日淨值，起點為 1，第一欄是我們的 30 檔，其餘是對照；缺行情時為 None
     recorded: pd.Timestamp  # 從這天起是每週實際記錄，之前是用當時的持股重建
 
 
-SIMULATED, HOLD = "每週調整", "買進不動"
+SIMULATED = "滾動調整"
 
 
 def empty() -> pd.DataFrame:
@@ -136,16 +136,11 @@ def join(past: pd.DataFrame, log: pd.DataFrame, prices, config) -> pd.DataFrame:
 
 
 def history(log, prices, days, benchmarks: dict[str, str]) -> pd.DataFrame:
-    """每日收盤淨值。買進不動是第一天買進後完全不調整，買進成本相同。"""
+    """每日收盤淨值。"""
     start = log["date"].min()
-    first, days = log[log["date"] == start], days[days >= start]
-
-    def follow(rows_on):
-        return [_drift(rows_on(day), prices, day, "Close")[0] for day in days]
-
-    table = pd.DataFrame(
-        {SIMULATED: follow(lambda day: log[log["date"] <= day]), HOLD: follow(lambda day: first)}, index=days
-    )
+    days = days[days >= start]
+    net = [_drift(log[log["date"] <= day], prices, day, "Close")[0] for day in days]
+    table = pd.DataFrame({SIMULATED: net}, index=days)
     for name, ticker in benchmarks.items():
         table[name] = prices[ticker]["Close"].reindex(days) / prices[ticker]["Open"].asof(start)
     return table
@@ -191,7 +186,7 @@ def status(log, newest: pd.DataFrame, prices, config, until: pd.Timestamp, recor
         day=day,
         value=value,
         cost=log.drop_duplicates("date")["cost"].sum(),
-        first_cost=log["cost"].iloc[0],
+        adjusted=log["date"].nunique() - 1,
         holdings=table.rename_axis("ticker").reset_index().sort_values(
             ["weight", "target"], ascending=False, ignore_index=True
         ),
